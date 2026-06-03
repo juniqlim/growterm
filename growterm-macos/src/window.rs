@@ -191,6 +191,16 @@ impl MacWindow {
         self.ns_window.makeKeyAndOrderFront(None);
     }
 
+    /// 이 창만 닫는다. 마지막 창이면 AppKit이
+    /// `applicationShouldTerminateAfterLastWindowClosed`에 따라 앱을 종료한다.
+    /// Retained를 clone해 디스패치 실행 시점까지 NSWindow 생존을 보장한다.
+    pub fn close(&self) {
+        let win = self.ns_window.clone();
+        dispatch_async_main(move || {
+            win.close();
+        });
+    }
+
     pub fn ns_window(&self) -> &NSWindow {
         &self.ns_window
     }

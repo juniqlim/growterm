@@ -188,6 +188,77 @@ fn screen_to_abs_row(tabs: &TabManager, screen_row: u16) -> u32 {
     }
 }
 
+/// 주어진 창에 대한 GPU 렌더러를 생성하고 이벤트 루프를 백그라운드 스레드로 시작한다.
+/// 최초 창(main)과 tear-off로 생성된 추가 창 모두 이 경로로 세션을 시작한다.
+/// `GpuDrawer::new`는 메인 스레드에서 호출되어야 하므로, 이 함수도 메인 스레드
+/// 컨텍스트(플랫폼 setup 콜백)에서 호출되어야 한다.
+pub fn launch_window(
+    window: Arc<MacWindow>,
+    rx: mpsc::Receiver<AppEvent>,
+    config: crate::config::Config,
+) {
+    let (width, height) = window.inner_size();
+    let font_path = resolve_font_path(&config.font_family);
+    let font_size = config.font_size;
+    let drawer = GpuDrawer::new(window.clone(), width, height, font_size, font_path.as_deref());
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(window.clone(), rx, drawer, config);
+        }));
+        if let Err(e) = result {
+            let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                format!("{e:?}")
+            };
+            let log_path = crate::config::config_dir().join("panic.log");
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .and_then(|mut f| writeln!(f, "[unix:{timestamp}] app thread panicked (catch_unwind): {msg}"));
+            eprintln!("app thread panicked: {msg}");
+            // 멀티창: 전체 프로세스를 종료하는 대신 패닉한 창만 닫는다.
+            // 창별 상태는 공유되지 않으므로 다른 창의 세션은 그대로 유지된다.
+            // 마지막 창이면 NSWindow close가 앱 종료를 트리거한다.
+            window.close();
+        }
+    });
+}
+
+/// 폰트 패밀리 이름을 파일 경로로 해석한다. 내장 폰트면 None.
+fn resolve_font_path(family: &str) -> Option<String> {
+    if family == "FiraCodeNerdFontMono-Retina" || family.is_empty() {
+        return None;
+    }
+    if std::path::Path::new(family).exists() {
+        return Some(family.to_string());
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let search_dirs = [
+        format!("{home}/Library/Fonts"),
+        "/Library/Fonts".to_string(),
+        "/System/Library/Fonts".to_string(),
+    ];
+    for dir in &search_dirs {
+        if let Ok(entries) = std::fs::read_dir(std::path::Path::new(dir)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().contains(family) {
+                    return Some(entry.path().to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: GpuDrawer, mut config: crate::config::Config) {
     let (cell_w, cell_h) = drawer.cell_size();
     let mut font_size = config.font_size;
@@ -380,9 +451,13 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 use crate::platform::key_convert::keycode as kc;
 
                 if modifiers.contains(Modifiers::SUPER) {
-                    // Cmd+N: new window (spawn new process)
+                    // Cmd+N: new window (same process, in-app multi-window)
                     if keycode == kc::ANSI_N {
-                        spawn_new_window();
+                        let cfg = config.clone();
+                        let size = config.window_size();
+                        crate::platform::spawn_window(size, None, move |window, rx| {
+                            launch_window(window, rx, cfg);
+                        });
                         continue;
                     }
 
@@ -1278,7 +1353,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 // Apply font changes
                 if new_config.font_family != config.font_family || new_config.font_size != config.font_size {
                     font_size = new_config.font_size;
-                    let font_path = crate::resolve_font_path(&new_config.font_family);
+                    let font_path = resolve_font_path(&new_config.font_family);
                     drawer.set_font(font_path.as_deref(), font_size);
                     let (cw, ch) = drawer.cell_size();
                     let (w, h) = window.inner_size();
@@ -1332,13 +1407,20 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 config = new_config;
             }
             AppEvent::CloseRequested => {
-                std::process::exit(0);
+                // 이 창만 닫고 run 루프를 종료한다. 루프 탈출 시 TabManager 등이
+                // drop되어 이 창의 PTY가 정리된다. 마지막 창이면 NSWindow close가
+                // 앱 종료를 트리거한다(멀티창에서 다른 창은 계속 유지).
+                window.close();
+                break;
             }
         }
     }
 }
 
 
+/// 별도 프로세스로 새 인스턴스를 띄운다. 같은-프로세스 멀티창 도입 후 미사용이나,
+/// 완전 격리된 인스턴스가 필요할 때를 위해 보존한다.
+#[allow(dead_code)]
 fn spawn_new_window() {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.canonicalize().unwrap_or(exe);

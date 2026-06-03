@@ -35,6 +35,7 @@ pub mod test_support {
 }
 
 use std::sync::mpsc;
+use std::sync::Arc;
 
 use objc2::runtime::ProtocolObject;
 use objc2::MainThreadMarker;
@@ -70,6 +71,29 @@ pub fn run(
     app.run();
 
     std::process::exit(0);
+}
+
+/// 런타임에 같은 프로세스 내 추가 창을 생성한다.
+///
+/// 메인 디스패치 큐에서 `MacWindow`를 만들고 입력 채널을 연결한 뒤,
+/// `setup` 콜백을 호출해 호출자가 해당 창의 렌더러/이벤트 루프를 시작하게 한다.
+/// `run`의 최초 창 생성과 동일한 절차이며, tear-off로 새 창을 띄울 때 사용한다.
+pub fn spawn_window<F>(size: (f64, f64), position: Option<(f64, f64)>, setup: F)
+where
+    F: FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + Send + 'static,
+{
+    crate::dispatch::dispatch_async_main(move || {
+        let mtm = MainThreadMarker::new().expect("spawn_window must run on main thread");
+        let mac_window = MacWindow::new(mtm, "growterm", size.0, size.1, position);
+        let (tx, rx) = mpsc::channel();
+        mac_window.set_sender(tx);
+        mac_window.show();
+        if let Some((x, y)) = position {
+            mac_window.set_position(x, y);
+        }
+        let mac_window = Arc::new(mac_window);
+        setup(mac_window, rx);
+    });
 }
 
 fn setup_main_menu(app: &NSApplication) {
