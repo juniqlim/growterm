@@ -196,6 +196,7 @@ pub fn launch_window(
     window: Arc<MacWindow>,
     rx: mpsc::Receiver<AppEvent>,
     config: crate::config::Config,
+    initial_tab: Option<Tab>,
 ) {
     let (width, height) = window.inner_size();
     let font_path = resolve_font_path(&config.font_family);
@@ -203,7 +204,7 @@ pub fn launch_window(
     let drawer = GpuDrawer::new(window.clone(), width, height, font_size, font_path.as_deref());
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(window.clone(), rx, drawer, config);
+            run(window.clone(), rx, drawer, config, initial_tab);
         }));
         if let Err(e) = result {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
@@ -259,7 +260,7 @@ fn resolve_font_path(family: &str) -> Option<String> {
     None
 }
 
-pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: GpuDrawer, mut config: crate::config::Config) {
+pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: GpuDrawer, mut config: crate::config::Config, initial_tab: Option<Tab>) {
     let (cell_w, cell_h) = drawer.cell_size();
     let mut font_size = config.font_size;
     let (width, height) = window.inner_size();
@@ -275,14 +276,23 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
         0.0
     };
     let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), initial_title_bar_height);
-    match Tab::spawn(rows, cols, window.clone()) {
-        Ok(tab) => {
+    match initial_tab {
+        Some(tab) => {
+            // tear-off로 넘어온 탭: redraw 대상을 이 창으로 바꾸고, add 후
+            // 이 창 크기에 맞춰 grid/PTY를 리사이즈한다.
+            tab.set_window(window.clone());
             tabs.add_tab(tab);
+            resize_all_tabs(&mut tabs, cols, rows);
         }
-        Err(e) => {
-            eprintln!("Failed to spawn PTY: {e}");
-            return;
-        }
+        None => match Tab::spawn(rows, cols, window.clone()) {
+            Ok(tab) => {
+                tabs.add_tab(tab);
+            }
+            Err(e) => {
+                eprintln!("Failed to spawn PTY: {e}");
+                return;
+            }
+        },
     }
 
     // Periodic 1-second redraw for pomodoro timer display
@@ -452,12 +462,25 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
 
                 if modifiers.contains(Modifiers::SUPER) {
                     // Cmd+N: new window (same process, in-app multi-window)
+                    // Cmd+Shift+N: 활성 탭을 새 창으로 분리(tear-off). 4단계에서
+                    // 드래그-아웃으로도 트리거되며, 이 단축키는 detach 단축키로 유지된다.
                     if keycode == kc::ANSI_N {
                         let cfg = config.clone();
                         let size = config.window_size();
-                        crate::platform::spawn_window(size, None, move |window, rx| {
-                            launch_window(window, rx, cfg);
-                        });
+                        if modifiers.contains(Modifiers::SHIFT) {
+                            // 마지막 탭은 분리하지 않는다(원래 창이 빈 상태가 됨).
+                            if tabs.tab_count() > 1 {
+                                if let Some(tab) = tabs.close_active() {
+                                    crate::platform::spawn_window(size, None, move |window, rx| {
+                                        launch_window(window, rx, cfg, Some(tab));
+                                    });
+                                }
+                            }
+                        } else {
+                            crate::platform::spawn_window(size, None, move |window, rx| {
+                                launch_window(window, rx, cfg, None);
+                            });
+                        }
                         continue;
                     }
 

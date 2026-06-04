@@ -28,6 +28,10 @@ pub struct Tab {
     pub kitty_keyboard_flags: Arc<AtomicU16>,
     pub copy_mode: CopyMode,
     pub selection: Selection,
+    /// io 스레드가 redraw를 보낼 현재 소속 창. tear-off로 탭을 다른 창으로
+    /// 옮길 때 set_window로 교체되어, PTY 출력이 올바른 창을 갱신하게 한다.
+    /// 단위 테스트에서는 창 없이 None으로 둔다(redraw는 무해하게 생략됨).
+    redraw_window: Arc<Mutex<Option<Arc<MacWindow>>>>,
 }
 
 pub struct TerminalState {
@@ -275,6 +279,12 @@ impl TabManager {
 }
 
 impl Tab {
+    /// 이 탭의 io 스레드가 redraw를 보낼 대상 창을 교체한다.
+    /// tear-off로 탭을 다른 창으로 옮긴 직후 새 창으로 갱신해야 한다.
+    pub fn set_window(&self, window: Arc<MacWindow>) {
+        *self.redraw_window.lock().unwrap() = Some(window);
+    }
+
     pub fn spawn(rows: u16, cols: u16, window: Arc<MacWindow>) -> Result<Self, std::io::Error> {
         Self::spawn_with_cwd(rows, cols, window, None)
     }
@@ -299,6 +309,7 @@ impl Tab {
         let mouse_mode = Arc::new(AtomicU8::new(0));
         let mouse_sgr = Arc::new(AtomicBool::new(false));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
+        let redraw_window = Arc::new(Mutex::new(Some(window)));
         let pty_writer = match growterm_pty::spawn_with_cwd(rows, cols, cwd) {
             Ok((reader, writer)) => {
                 let responder = writer.responder();
@@ -313,7 +324,7 @@ impl Tab {
                     Arc::clone(&mouse_mode),
                     Arc::clone(&mouse_sgr),
                     Arc::clone(&kitty_keyboard_flags),
-                    window,
+                    Arc::clone(&redraw_window),
                 );
                 writer
             }
@@ -333,6 +344,7 @@ impl Tab {
             kitty_keyboard_flags,
             copy_mode: CopyMode::new(),
             selection: Selection::default(),
+            redraw_window,
         })
     }
 }
@@ -348,7 +360,7 @@ fn start_io_thread(
     mouse_mode: Arc<AtomicU8>,
     mouse_sgr: Arc<AtomicBool>,
     negotiated_kitty_keyboard_flags: Arc<AtomicU16>,
-    window: Arc<MacWindow>,
+    redraw_window: Arc<Mutex<Option<Arc<MacWindow>>>>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 65536];
@@ -438,7 +450,9 @@ fn start_io_thread(
                         // redraw, avoiding redundant dispatch_async_f overhead.
                         let was_clean = !dirty.swap(true, Ordering::Relaxed);
                         if was_clean {
-                            window.request_redraw();
+                            if let Some(w) = redraw_window.lock().unwrap().as_ref() {
+                                w.request_redraw();
+                            }
                         }
                     }
                 }
@@ -450,7 +464,9 @@ fn start_io_thread(
                 }
             }
         }
-        window.request_redraw();
+        if let Some(w) = redraw_window.lock().unwrap().as_ref() {
+            w.request_redraw();
+        }
     });
 }
 
@@ -1162,6 +1178,7 @@ mod tests {
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             copy_mode: CopyMode::new(),
             selection: Selection::default(),
+            redraw_window: Arc::new(Mutex::new(None)),
         }
     }
 
