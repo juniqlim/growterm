@@ -1036,8 +1036,25 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
             }
             AppEvent::MouseUp(x, y) => {
                 if let Some(drag_idx) = tab_dragging.take() {
-                    let drag_distance = (x as f32 - tab_drag_start_x).abs();
                     let screen_w = window.inner_size().0 as f32;
+                    // 탭바 밖으로 드롭하면 그 탭을 새 창으로 분리(tear-off).
+                    // 마지막 탭은 분리하지 않는다(원래 창이 빈 상태가 됨).
+                    let in_tab_bar = tabs.show_tab_bar()
+                        && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height));
+                    if !in_tab_bar && tabs.tab_count() > 1 {
+                        if let Some(tab) = tabs.close_tab(drag_idx) {
+                            let cfg = config.clone();
+                            let size = config.window_size();
+                            crate::platform::spawn_window(size, None, move |window, rx| {
+                                launch_window(window, rx, cfg, Some(tab));
+                            });
+                            // 분리 후 남은 활성 탭 상태를 이 창에 맞게 복원.
+                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                        }
+                        window.request_redraw();
+                        continue;
+                    }
+                    let drag_distance = (x as f32 - tab_drag_start_x).abs();
                     let tab_w = screen_w / tabs.tab_count().max(1) as f32;
                     if drag_distance < tab_w * 0.3 {
                         // Small movement = click: switch to tab
