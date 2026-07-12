@@ -1368,6 +1368,26 @@ fn resize_expand_rows_restores_from_scrollback() {
 }
 
 #[test]
+fn resize_wider_and_taller_adjusts_restored_scrollback_row_width() {
+    // 창을 더 높고 더 넓게 늘리면 scrollback에서 복원된 행도 새 폭을 가져야 한다.
+    // (예전엔 복원 행이 옛 폭으로 남아 erase_in_line에서 index out of bounds 크래시)
+    let mut grid = Grid::new(5, 3);
+    for (r, ch) in ['A', 'B', 'C'].iter().enumerate() {
+        grid.apply(&TerminalCommand::CursorPosition { row: r as u16 + 1, col: 1 });
+        grid.apply(&TerminalCommand::Print(*ch));
+    }
+    // 축소로 A, B를 scrollback으로 밀어낸 뒤, 폭과 높이를 동시에 확대한다.
+    grid.resize(5, 1);
+    grid.resize(8, 4);
+    for (i, row) in grid.cells().iter().enumerate() {
+        assert_eq!(row.len(), 8, "row {i} width mismatch after resize");
+    }
+    // 커서를 복원 행 위에 두고 줄 전체 지우기(EraseInLine mode 2)를 해도 패닉하지 않아야 한다.
+    grid.apply(&TerminalCommand::CursorPosition { row: 1, col: 1 });
+    grid.apply(&TerminalCommand::EraseInLine(2));
+}
+
+#[test]
 fn resize_expand_restores_partial_scrollback() {
     let mut grid = Grid::new(5, 3);
     for (r, ch) in ['A', 'B', 'C'].iter().enumerate() {

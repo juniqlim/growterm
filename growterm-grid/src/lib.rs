@@ -225,7 +225,10 @@ impl Grid {
             if !self.in_alt_screen {
                 let restore = rows_to_add.min(self.scrollback.len());
                 for _ in 0..restore {
-                    let row = self.scrollback.pop().unwrap();
+                    let mut row = self.scrollback.pop().unwrap();
+                    // 복원 행은 아직 옛 폭이므로 새 폭에 맞춘다.
+                    // (아래 scrollback 폭 조정 루프는 이미 pop된 행을 놓친다)
+                    row.resize(new_cols, Cell::default());
                     self.cells.insert(0, row);
                 }
                 self.cursor_row += restore;
