@@ -101,6 +101,24 @@ fn resize_all_tabs(tabs: &mut TabManager, cols: u16, rows: u16) {
     }
 }
 
+/// 탭을 닫은 뒤 창을 어떻게 할지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTabOutcome {
+    /// 남은 탭이 없다 — 이 창만 닫는다. 마지막 창이면 AppKit이 앱을 종료한다.
+    /// 프로세스를 종료하면 멀티창에서 다른 창의 세션까지 죽는다.
+    CloseWindow,
+    /// 탭이 남았다 — 창을 유지한다.
+    KeepWindow,
+}
+
+fn close_tab_outcome(remaining_tabs: usize) -> CloseTabOutcome {
+    if remaining_tabs == 0 {
+        CloseTabOutcome::CloseWindow
+    } else {
+        CloseTabOutcome::KeepWindow
+    }
+}
+
 /// Save copy mode state to the current tab before switching away.
 fn save_tab_state(copy_mode: &mut CopyMode, sel: &mut Selection, tabs: &mut TabManager) {
     if let Some(tab) = tabs.active_tab_mut() {
@@ -532,8 +550,9 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     if keycode == kc::ANSI_W {
                         let had_tab_bar = tabs.show_tab_bar();
                         tabs.close_active();
-                        if tabs.is_empty() {
-                            std::process::exit(0);
+                        if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
+                            window.close();
+                            break;
                         }
                         restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
                         // Tab bar just disappeared — expand remaining tab by 1 row
@@ -1743,6 +1762,17 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
 mod tests {
     use super::*;
     use growterm_types::TerminalCommand;
+
+    #[test]
+    fn closing_last_tab_closes_only_this_window() {
+        // 프로세스를 종료하면 Cmd+W 한 번에 다른 창까지 다 꺼진다.
+        assert_eq!(close_tab_outcome(0), CloseTabOutcome::CloseWindow);
+    }
+
+    #[test]
+    fn closing_tab_with_others_remaining_keeps_window() {
+        assert_eq!(close_tab_outcome(2), CloseTabOutcome::KeepWindow);
+    }
 
     #[test]
     fn shell_escape_plain_path() {
