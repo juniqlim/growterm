@@ -217,11 +217,30 @@ const TAB_FONT_SIZE: f32 = 12.8;
 #[cfg(not(target_os = "macos"))]
 const TAB_BAR_PADDING: f32 = 6.4;
 
+/// 마우스가 올라간 탭. 닫기 버튼은 이 탭에만 그린다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabHover {
+    pub index: usize,
+    /// 닫기 버튼 위에 있는지
+    pub on_close: bool,
+}
+
+/// 탭 왼쪽 끝 닫기 버튼의 폭. 탭이 좁으면 전환하려다 닫기 쉬우므로 없앤다.
+pub fn tab_close_button_width(tab_w: f32, bar_h: f32) -> Option<f32> {
+    (tab_w >= bar_h * 5.0).then_some(bar_h)
+}
+
+/// 탭 안에서 제목이 시작하는 x. 가운데에 두되 닫기 버튼과 겹치면 밀어낸다.
+fn tab_title_x(tab_w: f32, text_w: f32, close_w: f32) -> f32 {
+    ((tab_w - text_w) / 2.0).max(close_w)
+}
+
 /// Tab bar rendering info passed from the app layer.
 pub struct TabBarInfo {
     pub titles: Vec<String>,
     pub active_index: usize,
     pub dragging_index: Option<usize>,
+    pub hover: Option<TabHover>,
 }
 
 impl GpuDrawer {
@@ -983,7 +1002,23 @@ impl GpuDrawer {
                 }
 
                 let text_w = title.chars().count() as f32 * tab_cw;
-                let mut cx = x + (tab_w - text_w) / 2.0;
+                let hover = tab_info.hover.filter(|h| h.index == i);
+                let close_w = hover.and_then(|_| tab_close_button_width(tab_w, bar_h));
+                if let (Some(hover), Some(close_w)) = (hover, close_w) {
+                    if hover.on_close {
+                        push_bg_rect(&mut tab_bg_verts, x, tab_y, close_w, bar_h, [0.3, 0.3, 0.3, 1.0]);
+                    }
+                    let region = self.ensure_tab_glyph_in_atlas('×');
+                    let text_y = tab_y + (bar_h - tab_ch) / 2.0;
+                    let (gx, gy) = region.origin(x + (close_w - tab_cw) / 2.0, text_y, text_y + tab_ascent);
+                    let color = if hover.on_close { [1.0; 3] } else { [0.6; 3] };
+                    push_glyph_quad(&mut tab_glyph_verts, &region, gx, gy, color);
+                }
+
+                let mut cx = match close_w {
+                    Some(close_w) => x + tab_title_x(tab_w, text_w, close_w),
+                    None => x + (tab_w - text_w) / 2.0,
+                };
                 for ch in title.chars() {
                     if ch == ' ' {
                         cx += tab_cw;
@@ -1577,6 +1612,24 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     fn tab_labels_stay_compact_off_macos() {
         assert_eq!((TAB_FONT_SIZE, TAB_BAR_PADDING), (12.8, 6.4));
+    }
+
+    #[test]
+    fn close_button_is_a_square_at_the_tab_edge() {
+        assert_eq!(tab_close_button_width(400.0, 36.0), Some(36.0));
+    }
+
+    #[test]
+    fn close_button_hides_on_narrow_tabs() {
+        assert_eq!(tab_close_button_width(180.0, 36.0), Some(36.0));
+        assert_eq!(tab_close_button_width(179.0, 36.0), None);
+    }
+
+    #[test]
+    fn title_stays_centred_unless_the_close_button_covers_it() {
+        assert_eq!(tab_title_x(400.0, 100.0, 0.0), 150.0);
+        assert_eq!(tab_title_x(400.0, 100.0, 36.0), 150.0);
+        assert_eq!(tab_title_x(200.0, 180.0, 36.0), 36.0);
     }
 
     #[test]

@@ -391,6 +391,10 @@ impl WindowState {
                     ));
                 }
             }
+            // 창 밖으로 나가면 음수 좌표로 알려 hover 표시를 지운다.
+            WindowEvent::CursorLeft { .. } if !self.mouse_left_pressed => {
+                self.send(AppEvent::MouseMoved(-1.0, -1.0, Modifiers::empty()));
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
                     let (x, y) = self.cursor_position;

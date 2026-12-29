@@ -162,6 +162,13 @@ define_class! {
             }
         }
 
+        /// 창 밖으로 나가면 음수 좌표로 알려 hover 표시를 지운다.
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().last_mouse_pos.set((-1.0, -1.0));
+            self.send_event(AppEvent::MouseMoved(-1.0, -1.0, Modifiers::empty()));
+        }
+
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
             // Cmd 키 변경 시 마지막 마우스 위치로 MouseMoved 재전송
@@ -453,7 +460,7 @@ impl TerminalView {
             ime_cursor_rect: RefCell::new(None),
             current_event: RefCell::new(None),
             pending_resize: Cell::new(None),
-            last_mouse_pos: Cell::new((0.0, 0.0)),
+            last_mouse_pos: Cell::new((-1.0, -1.0)),
             copy_mode_bypass_ime: Cell::new(false),
             ime_committed_from_composition: Cell::new(false),
         });
@@ -467,6 +474,7 @@ impl TerminalView {
             use objc2::AnyThread;
             use objc2_app_kit::{NSTrackingArea, NSTrackingAreaOptions};
             let options = NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::ActiveInKeyWindow
                 | NSTrackingAreaOptions::InVisibleRect;
             let tracking_area = unsafe {

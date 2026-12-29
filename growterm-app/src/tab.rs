@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crate::lock::LockRecover;
 
+use growterm_gpu_draw::TabHover;
 use growterm_grid::Grid;
 use crate::platform::MacWindow;
 use growterm_pty::PtyWriter;
@@ -309,6 +310,29 @@ impl TabManager {
         } else {
             None
         }
+    }
+
+    /// 닫기 버튼을 보여줄 탭과, 포인터가 그 버튼 위에 있는지.
+    /// 탭 바 밖이거나 탭이 좁아 버튼이 없으면 `None`.
+    pub fn tab_hover_at(
+        &self,
+        x: f32,
+        y: f32,
+        screen_w: f32,
+        tab_bar_h: f32,
+        title_bar_h: f32,
+    ) -> Option<TabHover> {
+        if x < 0.0 || !hit_test_tab_bar(y, tab_bar_h, self.tab_bar_y(title_bar_h)) {
+            return None;
+        }
+        let index = self.tab_index_at_x(x, screen_w)?;
+        let tab_w = screen_w / self.tabs.len() as f32;
+        let close_w = growterm_gpu_draw::tab_close_button_width(tab_w, tab_bar_h)?;
+        Some(TabHover { index, on_close: x - index as f32 * tab_w < close_w })
+    }
+
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
     }
 
     pub fn tab_bar_info(&self) -> TabBarInfo {
@@ -1797,6 +1821,66 @@ mod tests {
         assert_eq!(mgr.tab_index_at_x(300.0, 900.0), Some(1));
         assert_eq!(mgr.tab_index_at_x(600.0, 900.0), Some(2));
         assert_eq!(mgr.tab_index_at_x(899.0, 900.0), Some(2));
+    }
+
+    fn two_tabs() -> TabManager {
+        let mut mgr = TabManager::new();
+        mgr.add_tab(dummy_tab());
+        mgr.add_tab(dummy_tab());
+        mgr
+    }
+
+    #[test]
+    fn hover_tells_the_close_button_from_the_rest_of_the_tab() {
+        let mgr = two_tabs();
+        // 탭 폭 400, 바 높이 30, 타이틀바 50 → 바는 y 50..80, 버튼은 탭 왼쪽 30px
+        let at = |x, y| mgr.tab_hover_at(x, y, 800.0, 30.0, 50.0);
+        assert_eq!(at(0.0, 60.0), Some(TabHover { index: 0, on_close: true }));
+        assert_eq!(at(30.0, 60.0), Some(TabHover { index: 0, on_close: false }));
+        assert_eq!(at(429.0, 60.0), Some(TabHover { index: 1, on_close: true }));
+        assert_eq!(at(430.0, 60.0), Some(TabHover { index: 1, on_close: false }));
+    }
+
+    #[test]
+    fn no_hover_outside_the_tab_bar() {
+        let mgr = two_tabs();
+        assert_eq!(mgr.tab_hover_at(10.0, 49.0, 800.0, 30.0, 50.0), None);
+        assert_eq!(mgr.tab_hover_at(10.0, 80.0, 800.0, 30.0, 50.0), None);
+        assert_eq!(mgr.tab_hover_at(-1.0, -1.0, 800.0, 30.0, 0.0), None);
+        assert_eq!(mgr.tab_hover_at(-1.0, 10.0, 800.0, 30.0, 0.0), None);
+    }
+
+    #[test]
+    fn no_close_button_on_narrow_tabs() {
+        let mgr = two_tabs();
+        assert_eq!(mgr.tab_hover_at(5.0, 5.0, 200.0, 30.0, 0.0), None);
+    }
+
+    #[test]
+    fn no_hover_with_a_single_tab() {
+        let mut mgr = TabManager::new();
+        mgr.add_tab(dummy_tab());
+        assert_eq!(mgr.tab_hover_at(5.0, 5.0, 800.0, 30.0, 0.0), None);
+    }
+
+    #[test]
+    fn closing_an_inactive_tab_keeps_the_active_one() {
+        let mut mgr = two_tabs();
+        mgr.add_tab(dummy_tab());
+        for closing in [0, 2] {
+            let mut mgr2 = two_tabs();
+            mgr2.add_tab(dummy_tab());
+            mgr2.switch_to(1);
+            let active = mgr2.active_tab().unwrap().id;
+            mgr2.close_tab(closing);
+            assert_eq!(mgr2.active_tab().unwrap().id, active);
+        }
+        // 위치가 바뀌어도 id로 같은 탭을 찾는다
+        let id = mgr.tabs()[2].id;
+        mgr.move_tab(2, 0);
+        assert_eq!(mgr.index_of(id), Some(0));
+        mgr.close_tab(0);
+        assert_eq!(mgr.index_of(id), None);
     }
 
     #[test]

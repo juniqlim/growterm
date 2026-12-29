@@ -137,6 +137,20 @@ fn close_tab_outcome(remaining_tabs: usize) -> CloseTabOutcome {
     }
 }
 
+/// Tab bar just disappeared — expand remaining tab by 1 row
+fn grow_into_tab_bar(tabs: &mut TabManager, drawer: &GpuDrawer, window: &MacWindow, title_bar_height: f32) {
+    let (cw, ch) = drawer.cell_size();
+    let (w, h) = window.inner_size();
+    let cols = (w as f32 / cw).floor().max(1.0) as u16;
+    let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
+    if let Some(t) = tabs.active_tab_mut() {
+        let mut st = t.terminal.lock_recover();
+        st.grid.resize(cols, rows);
+        drop(st);
+        let _ = t.pty_writer.resize(rows, cols);
+    }
+}
+
 /// Save copy mode state to the current tab before switching away.
 fn save_tab_state(copy_mode: &mut CopyMode, sel: &mut Selection, tabs: &mut TabManager) {
     if let Some(tab) = tabs.active_tab_mut() {
@@ -415,6 +429,18 @@ pub fn run(
     const COPY_FLASH_DURATION: Duration = Duration::from_millis(150);
     let mut tab_dragging: Option<usize> = None;
     let mut tab_drag_start_x: f32 = 0.0;
+    // 닫기 버튼을 누른 채인 탭의 id. 버튼 위에서 떼야 닫힌다.
+    let mut tab_close_pressed: Option<u64> = None;
+    let mut mouse_pos: (f32, f32) = (-1.0, -1.0);
+    macro_rules! tab_hover {
+        () => {
+            if tab_dragging.is_some() {
+                None
+            } else {
+                tabs.tab_hover_at(mouse_pos.0, mouse_pos.1, window.inner_size().0 as f32, drawer.tab_bar_height(), title_bar_height)
+            }
+        };
+    }
     let mut last_title: Option<String> = None;
     let mut last_ime_cursor_rect: Option<(f32, f32, f32, f32)> = None;
 
@@ -439,7 +465,8 @@ pub fn run(
             } else {
                 None
             };
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), scrollbar_dragging || scrollbar_visible_until.map_or(false, |t| t > Instant::now()), copy_flash, tab_dragging, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
+            let hover = tab_hover!();
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), scrollbar_dragging || scrollbar_visible_until.map_or(false, |t| t > Instant::now()), copy_flash, tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
@@ -452,7 +479,8 @@ pub fn run(
             } else {
                 None
             };
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), true, copy_flash, tab_dragging, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
+            let hover = tab_hover!();
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), true, copy_flash, tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
@@ -618,18 +646,8 @@ pub fn run(
                             break;
                         }
                         restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
-                        // Tab bar just disappeared — expand remaining tab by 1 row
                         if had_tab_bar && !tabs.show_tab_bar() {
-                            let (cw, ch) = drawer.cell_size();
-                            let (w, h) = window.inner_size();
-                            let cols = (w as f32 / cw).floor().max(1.0) as u16;
-                            let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
-                            if let Some(t) = tabs.active_tab_mut() {
-                                let mut st = t.terminal.lock_recover();
-                                st.grid.resize(cols, rows);
-                                drop(st);
-                                let _ = t.pty_writer.resize(rows, cols);
-                            }
+                            grow_into_tab_bar(&mut tabs, &drawer, &window, title_bar_height);
                         }
                         do_render!();
                         continue;
@@ -1025,6 +1043,17 @@ pub fn run(
             AppEvent::MouseDown(x, y, modifiers) => {
                 let (cw, ch) = drawer.cell_size();
 
+                // 닫기 버튼. 화면에 보이던 버튼만 눌린다.
+                let shown = tab_hover!();
+                mouse_pos = (x as f32, y as f32);
+                if let Some(hover) = tab_hover!() {
+                    if hover.on_close && shown.is_some_and(|s| s.index == hover.index) {
+                        tab_close_pressed = Some(tabs.tabs()[hover.index].id);
+                        window.request_redraw();
+                        continue;
+                    }
+                }
+
                 // Tab bar click: start drag
                 if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height)) {
                     let screen_w = window.inner_size().0 as f32;
@@ -1090,6 +1119,14 @@ pub fn run(
                 window.request_redraw();
             }
             AppEvent::MouseDragged(x, y) => {
+                let shown = tab_hover!();
+                mouse_pos = (x as f32, y as f32);
+                if tab_hover!() != shown {
+                    window.request_redraw();
+                }
+                if tab_close_pressed.is_some() {
+                    continue;
+                }
                 if let Some(drag_idx) = tab_dragging {
                     let screen_w = window.inner_size().0 as f32;
                     if let Some(target) = tabs.tab_index_at_x(x as f32, screen_w) {
@@ -1131,6 +1168,26 @@ pub fn run(
                 }
             }
             AppEvent::MouseUp(x, y) => {
+                mouse_pos = (x as f32, y as f32);
+                if let Some(id) = tab_close_pressed.take() {
+                    let released_on = tab_hover!().filter(|h| h.on_close).map(|h| h.index);
+                    if let Some(index) = tabs.index_of(id).filter(|i| Some(*i) == released_on) {
+                        let closing_active = index == tabs.active_index();
+                        if closing_active {
+                            record_cwd(&tabs, window_id);
+                        }
+                        tabs.close_tab(index);
+                        if closing_active {
+                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                        }
+                        // 닫기 버튼은 탭 바가 있을 때만 있으므로 탭이 하나는 남는다.
+                        if !tabs.show_tab_bar() {
+                            grow_into_tab_bar(&mut tabs, &drawer, &window, title_bar_height);
+                        }
+                    }
+                    do_render!();
+                    continue;
+                }
                 if let Some(drag_idx) = tab_dragging.take() {
                     let screen_w = window.inner_size().0 as f32;
                     // 탭바 밖으로 드롭하면 그 탭을 새 창으로 분리(tear-off).
@@ -1192,7 +1249,14 @@ pub fn run(
                 }
             }
             AppEvent::MouseMoved(x, y, modifiers) => {
-                let new_ranges: Vec<(u32, u16, u16)> = if modifiers.contains(Modifiers::SUPER) {
+                let shown = tab_hover!();
+                mouse_pos = (x as f32, y as f32);
+                if tab_hover!() != shown {
+                    window.request_redraw();
+                }
+                // 음수 좌표는 포인터가 창 밖으로 나갔다는 뜻이다.
+                let inside = x >= 0.0 && y >= 0.0;
+                let new_ranges: Vec<(u32, u16, u16)> = if inside && modifiers.contains(Modifiers::SUPER) {
                     let (cw, ch) = drawer.cell_size();
                     let (screen_row, col) = selection::mouse_pixel_to_cell(
                         x as f32, y as f32, cw, ch,
@@ -1788,7 +1852,7 @@ fn shell_escape(path: &str) -> String {
 }
 
 /// Returns true if the glyph budget was exceeded and another redraw is needed.
-fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, copy_flash: Option<(u16, u16, Instant)>, tab_dragging: Option<usize>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
+fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, copy_flash: Option<(u16, u16, Instant)>, tab_dragging: Option<usize>, tab_hover: Option<growterm_gpu_draw::TabHover>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
     let tab = match tabs.active_tab() {
         Some(t) => t,
         None => return false,
@@ -1924,6 +1988,7 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
             titles: info.titles,
             active_index: info.active_index,
             dragging_index: tab_dragging,
+            hover: tab_hover,
         })
     } else {
         None

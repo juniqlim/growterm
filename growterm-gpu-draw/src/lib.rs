@@ -5,7 +5,7 @@ mod renderer;
 
 pub use atlas::{GlyphAtlas, LazyFonts};
 pub use platform_font::FontCandidates;
-pub use renderer::{Frame, GpuDrawer, TabBarInfo};
+pub use renderer::{tab_close_button_width, Frame, GpuDrawer, TabBarInfo, TabHover};
 
 #[cfg(test)]
 mod tests {
