@@ -461,8 +461,8 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 f.log(&format!("event:{} phase:{:?}", event_name, pomodoro.phase()));
             }
         }
-        let has_scrollback = tabs.active_tab()
-            .map(|t| t.terminal.lock_recover().grid.scrollback_len() > 0)
+        let under_title_bar = tabs.active_tab()
+            .map(|t| crate::tab::slides_under_title_bar(&t.terminal.lock_recover().grid))
             .unwrap_or(false);
         match event {
             AppEvent::TextCommit(text) => {
@@ -988,7 +988,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
 
                 // Mouse tracking: send SGR report to PTY
                 {
-                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback);
+                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
                     if let Some(tab) = tabs.active_tab_mut() {
                         let mode = tab.mouse_mode.load(Ordering::Relaxed);
                         if mode > 0 {
@@ -1008,7 +1008,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     if has_scrollback_content {
                         scrollbar_dragging = true;
                         scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                        let tab_bar_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback);
+                        let tab_bar_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
                         apply_scrollbar_drag(&tabs, y, screen_h, tab_bar_offset);
                         do_render!(scrollbar: true);
                         continue;
@@ -1016,7 +1016,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 }
 
                 let (screen_row, col) =
-                    selection::mouse_pixel_to_cell(x as f32, y as f32, cw, ch, tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback));
+                    selection::mouse_pixel_to_cell(x as f32, y as f32, cw, ch, tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar));
                 let abs_row = screen_to_abs_row(&tabs, screen_row);
 
                 // Cmd+Click: open URL under cursor
@@ -1053,7 +1053,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 }
                 // Mouse tracking: send SGR drag report to PTY
                 {
-                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback);
+                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
                     if let Some(tab) = tabs.active_tab_mut() {
                         let mode = tab.mouse_mode.load(Ordering::Relaxed);
                         if mode >= 2 {
@@ -1065,7 +1065,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 }
                 if scrollbar_dragging {
                     let screen_h = window.inner_size().1 as f32;
-                    let tab_bar_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback);
+                    let tab_bar_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
                     apply_scrollbar_drag(&tabs, y, screen_h, tab_bar_offset);
                     scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
                     do_render!(scrollbar: true);
@@ -1073,7 +1073,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     let (cw, ch) = drawer.cell_size();
                     let (screen_row, col) = selection::mouse_pixel_to_cell(
                         x as f32, y as f32, cw, ch,
-                        tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback),
+                        tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar),
                     );
                     let abs_row = screen_to_abs_row(&tabs, screen_row);
                     sel.update(abs_row, col);
@@ -1122,7 +1122,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
 
                 // Mouse tracking: send SGR release report to PTY
                 {
-                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback);
+                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
                     if let Some(tab) = tabs.active_tab_mut() {
                         let mode = tab.mouse_mode.load(Ordering::Relaxed);
                         if mode > 0 {
@@ -1134,7 +1134,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
 
                 if sel.active {
                     let (screen_row, col) =
-                        selection::mouse_pixel_to_cell(x as f32, y as f32, cw, ch, tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback));
+                        selection::mouse_pixel_to_cell(x as f32, y as f32, cw, ch, tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar));
                     let abs_row = screen_to_abs_row(&tabs, screen_row);
                     sel.update(abs_row, col);
                     sel.finish();
@@ -1146,7 +1146,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     let (cw, ch) = drawer.cell_size();
                     let (screen_row, col) = selection::mouse_pixel_to_cell(
                         x as f32, y as f32, cw, ch,
-                        tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, has_scrollback),
+                        tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar),
                     );
                     if let Some(tab) = tabs.active_tab() {
                         let abs_row = screen_to_abs_row(&tabs, screen_row);
@@ -1703,6 +1703,7 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
     };
 
     let scrollback_len = state.grid.scrollback_len();
+    let under_title_bar = crate::tab::slides_under_title_bar(&state.grid);
     let rows = state.grid.cells().len();
     let scroll_offset = state.grid.scroll_offset();
     let scrollbar = if show_scrollbar && scrollback_len > 0 {
@@ -1822,8 +1823,7 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
         None
     };
 
-    let has_scrollback = scrollback_len > 0;
-    let y_offset = crate::tab::content_y_offset(show_tab_bar, drawer.tab_bar_height(), title_bar_height, has_scrollback);
+    let y_offset = crate::tab::content_y_offset(show_tab_bar, drawer.tab_bar_height(), title_bar_height, under_title_bar);
     drawer.draw(&commands, scrollbar, tab_bar.as_ref(), is_break, break_text, transparent_tab_bar, y_offset, title_bar_height, header_opacity, unfocused_tint);
     false
 }

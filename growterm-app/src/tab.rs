@@ -97,15 +97,34 @@ pub fn hit_test_tab_bar(y: f32, tab_bar_h: f32, tab_bar_y: f32) -> bool {
     y >= tab_bar_y && y < tab_bar_y + tab_bar_h
 }
 
+/// Whether the content runs up under the transparent title bar. It does once
+/// it fills the screen and has history above it. After Ctrl+L there is history
+/// but the prompt is on the top row, where the title bar would cover it.
+pub fn slides_under_title_bar(grid: &Grid) -> bool {
+    if grid.scrollback_len() == 0 {
+        return false;
+    }
+    if grid.scroll_offset() > 0 {
+        return true;
+    }
+    let cells = grid.cells();
+    let cursor_on_last_row = grid.cursor_pos().0 as usize + 1 >= cells.len();
+    cursor_on_last_row
+        || cells.last().is_some_and(|row| {
+            row.iter()
+                .any(|c| c.character != ' ' || c.bg != growterm_types::Color::Default)
+        })
+}
+
 /// Content Y offset for rendering — where terminal content starts.
 pub fn content_y_offset(
     show_tab_bar: bool,
     tab_bar_h: f32,
     title_bar_h: f32,
-    has_scrollback: bool,
+    under_title_bar: bool,
 ) -> f32 {
     let transparent = title_bar_h > 0.0;
-    if transparent && has_scrollback {
+    if transparent && under_title_bar {
         return if show_tab_bar { tab_bar_h } else { 0.0 };
     }
     if !show_tab_bar {
@@ -230,7 +249,7 @@ impl TabManager {
     }
 
     /// Terminal rows adjusted for title/tab bar offsets.
-    /// Always uses has_scrollback=false so PTY row count stays stable.
+    /// Always uses under_title_bar=false so PTY row count stays stable.
     pub fn term_rows(&self, screen_h: u32, cell_h: f32, tab_bar_h: f32, title_bar_h: f32) -> u16 {
         rows_below_bars(self.show_tab_bar(), screen_h, cell_h, tab_bar_h, title_bar_h)
     }
@@ -248,8 +267,8 @@ impl TabManager {
     }
 
     /// Y pixel offset for mouse events — mirrors renderer y_off logic.
-    pub fn mouse_y_offset(&self, tab_bar_h: f32, title_bar_h: f32, has_scrollback: bool) -> f32 {
-        content_y_offset(self.show_tab_bar(), tab_bar_h, title_bar_h, has_scrollback)
+    pub fn mouse_y_offset(&self, tab_bar_h: f32, title_bar_h: f32, under_title_bar: bool) -> f32 {
+        content_y_offset(self.show_tab_bar(), tab_bar_h, title_bar_h, under_title_bar)
     }
 
     pub fn tab_bar_y(&self, title_bar_h: f32) -> f32 {
@@ -1196,6 +1215,56 @@ mod tests {
             content_y_offset(true, TAB_BAR_H, TITLE_BAR_H, true),
             TAB_BAR_H
         );
+    }
+
+    // --- slides_under_title_bar tests ---
+
+    fn grid_after(bytes: &[u8]) -> Grid {
+        let mut grid = Grid::new(20, 4);
+        for cmd in VtParser::new().parse(bytes) {
+            grid.apply(&cmd);
+        }
+        grid
+    }
+
+    const SIX_LINES: &[u8] = b"1\r\n2\r\n3\r\n4\r\n5\r\n6";
+
+    #[test]
+    fn full_screen_with_scrollback_slides_under_title_bar() {
+        assert!(slides_under_title_bar(&grid_after(SIX_LINES)));
+    }
+
+    #[test]
+    fn fresh_screen_stays_below_title_bar() {
+        assert!(!slides_under_title_bar(&grid_after(b"$ ")));
+    }
+
+    #[test]
+    fn screen_cleared_by_ctrl_l_stays_below_title_bar() {
+        // Ctrl+L keeps the scrollback but puts the prompt back on the top row.
+        let grid = grid_after(&[SIX_LINES, b"\x1b[H\x1b[2J$ "].concat());
+        assert!(grid.scrollback_len() > 0);
+        assert!(!slides_under_title_bar(&grid));
+    }
+
+    #[test]
+    fn clear_command_stays_below_title_bar() {
+        let grid = grid_after(&[SIX_LINES, b"\x1b[3J\x1b[H\x1b[2J$ "].concat());
+        assert!(!slides_under_title_bar(&grid));
+    }
+
+    #[test]
+    fn cursor_on_an_empty_last_row_still_counts_as_full() {
+        // Output that ends in a newline must not make the screen jump.
+        let grid = grid_after(&[SIX_LINES, b"\r\n"].concat());
+        assert!(slides_under_title_bar(&grid));
+    }
+
+    #[test]
+    fn looking_back_after_a_clear_slides_under_title_bar() {
+        let mut grid = grid_after(&[SIX_LINES, b"\x1b[H\x1b[2J$ "].concat());
+        grid.scroll_up_view(1);
+        assert!(slides_under_title_bar(&grid));
     }
 
     // --- tab_bar_y_position tests ---
