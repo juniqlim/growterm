@@ -39,3 +39,7 @@ harness = false
 [[test]]
 name = "cmd_v_paste_event"
 harness = false
+
+[[test]]
+name = "view_menu_checks"
+harness = false

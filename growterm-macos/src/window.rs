@@ -3,7 +3,8 @@ use std::ptr::NonNull;
 use std::sync::mpsc::Sender;
 
 use objc2::rc::Retained;
-use objc2::MainThreadMarker;
+use objc2::runtime::Sel;
+use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -142,23 +143,23 @@ impl MacWindow {
     pub fn set_has_selection(&self, _has_selection: bool) {}
 
     pub fn set_pomodoro_checked(&self, checked: bool) {
-        set_view_menu_item_checked(0, checked);
+        set_view_menu_item_checked(sel!(togglePomodoro:), checked);
     }
 
     pub fn set_response_timer_checked(&self, checked: bool) {
-        set_view_menu_item_checked(1, checked);
+        set_view_menu_item_checked(sel!(toggleResponseTimer:), checked);
     }
 
     pub fn set_coaching_checked(&self, checked: bool) {
-        set_view_menu_item_checked(2, checked);
+        set_view_menu_item_checked(sel!(toggleCoaching:), checked);
     }
 
     pub fn set_coaching_menu_enabled(&self, enabled: bool) {
-        set_view_menu_item_enabled(2, enabled);
+        set_view_menu_item_enabled(sel!(toggleCoaching:), enabled);
     }
 
     pub fn set_transparent_tab_bar_checked(&self, checked: bool) {
-        set_view_menu_item_checked(3, checked);
+        set_view_menu_item_checked(sel!(toggleTransparentTabBar:), checked);
     }
 
     pub fn set_transparent_mode(&self, enabled: bool) {
@@ -232,14 +233,18 @@ impl MacWindow {
     }
 }
 
-fn with_view_menu_item(index: isize, f: impl FnOnce(&objc2_app_kit::NSMenuItem) + Send + 'static) {
+/// 항목은 순번이 아니라 동작으로 찾는다. 메뉴에 항목이 끼어들어도 어긋나지 않는다.
+fn with_view_menu_item(action: Sel, f: impl FnOnce(&objc2_app_kit::NSMenuItem) + Send + 'static) {
     dispatch_async_main(move || {
         let mtm = MainThreadMarker::new().unwrap();
         let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
         if let Some(menu) = app.mainMenu() {
             if let Some(view_menu_item) = menu.itemAtIndex(1) {
                 if let Some(view_menu) = view_menu_item.submenu() {
-                    if let Some(item) = view_menu.itemAtIndex(index) {
+                    if let Some(item) = (0..view_menu.numberOfItems())
+                        .filter_map(|i| view_menu.itemAtIndex(i))
+                        .find(|item| item.action() == Some(action))
+                    {
                         f(&item);
                     }
                 }
@@ -248,14 +253,14 @@ fn with_view_menu_item(index: isize, f: impl FnOnce(&objc2_app_kit::NSMenuItem) 
     });
 }
 
-fn set_view_menu_item_checked(index: isize, checked: bool) {
-    with_view_menu_item(index, move |item| {
+fn set_view_menu_item_checked(action: Sel, checked: bool) {
+    with_view_menu_item(action, move |item| {
         item.setState(if checked { 1 } else { 0 });
     });
 }
 
-fn set_view_menu_item_enabled(index: isize, enabled: bool) {
-    with_view_menu_item(index, move |item| {
+fn set_view_menu_item_enabled(action: Sel, enabled: bool) {
+    with_view_menu_item(action, move |item| {
         item.setEnabled(enabled);
     });
 }
