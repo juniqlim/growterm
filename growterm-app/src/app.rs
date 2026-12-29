@@ -1292,6 +1292,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         tabs.show_tab_bar(),
                         drawer.tab_bar_height(),
                         title_bar_height,
+                        crate::tab::slides_under_title_bar(&state.grid),
                         cw,
                         ch,
                         cursor,
@@ -1680,12 +1681,13 @@ fn ime_cursor_rect_pixels(
     show_tab_bar: bool,
     tab_bar_h: f32,
     title_bar_h: f32,
+    under_title_bar: bool,
     cell_w: f32,
     cell_h: f32,
     cursor: Option<(u16, u16)>,
 ) -> Option<(f32, f32, f32, f32)> {
     let (row, col) = cursor?;
-    let y_offset = crate::tab::content_y_offset(show_tab_bar, tab_bar_h, title_bar_h, false);
+    let y_offset = crate::tab::content_y_offset(show_tab_bar, tab_bar_h, title_bar_h, under_title_bar);
     Some((col as f32 * cell_w, y_offset + row as f32 * cell_h, cell_w, cell_h))
 }
 
@@ -2197,22 +2199,32 @@ mod tests {
 
     #[test]
     fn ime_cursor_rect_pixels_returns_none_without_cursor() {
-        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, 10.0, 20.0, None);
+        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, false, 10.0, 20.0, None);
 
         assert!(rect.is_none());
     }
 
     #[test]
     fn ime_cursor_rect_pixels_uses_cursor_position() {
-        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, 10.0, 20.0, Some((2, 3)));
+        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, false, 10.0, 20.0, Some((2, 3)));
 
         assert_eq!(rect, Some((30.0, 58.0, 10.0, 20.0)));
     }
 
     #[test]
     fn ime_cursor_rect_pixels_includes_tab_bar_offset() {
-        let rect = ime_cursor_rect_pixels(true, 24.0, 18.0, 10.0, 20.0, Some((1, 2)));
+        let rect = ime_cursor_rect_pixels(true, 24.0, 18.0, false, 10.0, 20.0, Some((1, 2)));
 
         assert_eq!(rect, Some((20.0, 62.0, 10.0, 20.0)));
+    }
+
+    #[test]
+    fn ime_cursor_rect_pixels_follows_content_under_title_bar() {
+        // A full screen is drawn from the top, so the title bar adds nothing.
+        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, true, 10.0, 20.0, Some((2, 3)));
+        assert_eq!(rect, Some((30.0, 40.0, 10.0, 20.0)));
+
+        let rect = ime_cursor_rect_pixels(true, 24.0, 18.0, true, 10.0, 20.0, Some((1, 2)));
+        assert_eq!(rect, Some((20.0, 44.0, 10.0, 20.0)));
     }
 }
