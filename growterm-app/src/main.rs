@@ -2,6 +2,7 @@ mod lock;
 mod app;
 mod config;
 mod copy_mode;
+mod last_cwd;
 mod search_mode;
 mod pomodoro;
 mod platform;
@@ -89,6 +90,6 @@ fn main() {
     crate::platform::run(window_size, window_position, move |window, rx| {
         // launch_window는 메인 스레드(setup 콜백) 컨텍스트에서 호출되어야 한다
         // (GpuDrawer 생성이 UI 스레드를 요구).
-        app::launch_window(window, rx, config, None);
+        app::launch_window(window, rx, config, None, last_cwd::last_cwd().load());
     });
 }
