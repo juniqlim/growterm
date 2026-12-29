@@ -133,13 +133,57 @@ pub fn convert_key(
                 }
                 Some(c)
             })?;
-            growterm_types::Key::Char(c)
+            // 단축키는 한글 입력 상태에서도 영문 자리로 동작해야 한다.
+            let shortcut = modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT);
+            let letter = if shortcut && is_hangul(c) { ansi_letter(keycode) } else { None };
+            growterm_types::Key::Char(match letter {
+                Some(l) if modifiers.contains(Modifiers::SHIFT) => l.to_ascii_uppercase(),
+                Some(l) => l,
+                None => c,
+            })
         }
     };
 
     Some(growterm_types::KeyEvent {
         key,
         modifiers: mods,
+    })
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+/// 키 자리에 해당하는 영문 소문자 (US 자판 기준)
+fn ansi_letter(keycode: u16) -> Option<char> {
+    Some(match keycode {
+        0x00 => 'a',
+        0x0B => 'b',
+        0x08 => 'c',
+        0x02 => 'd',
+        0x0E => 'e',
+        0x03 => 'f',
+        0x05 => 'g',
+        0x04 => 'h',
+        0x22 => 'i',
+        0x26 => 'j',
+        0x28 => 'k',
+        0x25 => 'l',
+        0x2E => 'm',
+        0x2D => 'n',
+        0x1F => 'o',
+        0x23 => 'p',
+        0x0C => 'q',
+        0x0F => 'r',
+        0x01 => 's',
+        0x11 => 't',
+        0x20 => 'u',
+        0x09 => 'v',
+        0x0D => 'w',
+        0x07 => 'x',
+        0x10 => 'y',
+        0x06 => 'z',
+        _ => return None,
     })
 }
 
@@ -161,6 +205,36 @@ fn convert_modifiers(modifiers: Modifiers) -> growterm_types::Modifiers {
 mod tests {
     use super::*;
     use growterm_types::{Key, KeyEvent, Modifiers as TypeMods};
+
+    #[test]
+    fn ctrl_letter_works_while_typing_korean() {
+        // 한글 입력 상태에서 macOS는 B 키를 "ㅠ"로 알려준다.
+        for (keycode, jamo, letter) in [(0x0B, "ㅠ", 'b'), (0x08, "ㅊ", 'c'), (0x25, "ㅣ", 'l')] {
+            assert_eq!(
+                convert_key(keycode, Some(jamo), Modifiers::CONTROL),
+                Some(KeyEvent { key: Key::Char(letter), modifiers: TypeMods::CTRL })
+            );
+        }
+    }
+
+    #[test]
+    fn option_letter_works_while_typing_korean() {
+        let key = |mods| convert_key(0x0B, Some("ㅠ"), mods).unwrap().key;
+        assert_eq!(key(Modifiers::ALT), Key::Char('b'));
+        assert_eq!(key(Modifiers::ALT | Modifiers::SHIFT), Key::Char('B'));
+    }
+
+    #[test]
+    fn korean_without_ctrl_or_option_is_left_alone() {
+        assert_eq!(convert_key(0x0B, Some("ㅠ"), Modifiers::empty()).unwrap().key, Key::Char('ㅠ'));
+        assert_eq!(convert_key(0x0C, Some("ㅃ"), Modifiers::SHIFT).unwrap().key, Key::Char('ㅃ'));
+    }
+
+    #[test]
+    fn ctrl_keeps_the_letter_of_other_layouts() {
+        // Dvorak에서는 같은 자리의 키가 x다. 자리만 보고 b로 바꾸면 안 된다.
+        assert_eq!(convert_key(0x0B, Some("x"), Modifiers::CONTROL).unwrap().key, Key::Char('x'));
+    }
 
     #[test]
     fn return_key() {
