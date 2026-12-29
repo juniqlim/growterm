@@ -3,22 +3,7 @@ use wgpu::util::DeviceExt;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::atlas::GlyphAtlas;
-
-#[cfg(target_os = "macos")]
-use std::sync::Mutex;
-#[cfg(target_os = "macos")]
-pub static GLYPH_LOG: std::sync::LazyLock<Mutex<Option<std::fs::File>>> = std::sync::LazyLock::new(|| {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = std::path::PathBuf::from(home).join("Library/Logs/growterm");
-    let _ = std::fs::create_dir_all(&dir);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("glyph.log"))
-        .ok();
-    Mutex::new(file)
-});
+use crate::atlas::{GlyphAtlas, LazyFonts};
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -111,8 +96,8 @@ fn push_glyph_quad(
     verts.push(GlyphVertex { position: [gx, gy + gh], tex_coords: [region.u0, region.v1], color });
 }
 
-const TAB_FONT_SIZE: f32 = 24.0;
-const TAB_BAR_PADDING: f32 = 8.0;
+const TAB_FONT_SIZE: f32 = 12.8;
+const TAB_BAR_PADDING: f32 = 6.4;
 
 /// Tab bar rendering info passed from the app layer.
 pub struct TabBarInfo {
@@ -413,13 +398,10 @@ impl GpuDrawer {
         });
 
         let font = std::sync::Arc::new(GlyphAtlas::load_font(font_size, font_path));
-        let fallback_font = std::sync::Arc::new(GlyphAtlas::load_fallback_font(font_size));
-        let bold_font = std::sync::Arc::new(GlyphAtlas::load_builtin_bold_font(font_size));
-        let bold_fallback_font = std::sync::Arc::new(GlyphAtlas::load_fallback_bold_font(font_size));
-        let atlas = GlyphAtlas::with_shared_fonts(font_size, font, fallback_font.clone(), bold_font, bold_fallback_font.clone());
-        let tab_bold_font = std::sync::Arc::new(GlyphAtlas::load_builtin_bold_font(TAB_FONT_SIZE));
-        let tab_bold_fallback = std::sync::Arc::new(GlyphAtlas::load_fallback_bold_font(TAB_FONT_SIZE));
-        let tab_atlas = GlyphAtlas::with_shared_fonts(TAB_FONT_SIZE, std::sync::Arc::new(GlyphAtlas::load_builtin_font(TAB_FONT_SIZE)), fallback_font, tab_bold_font, tab_bold_fallback);
+        let fonts = LazyFonts::default();
+        let atlas = GlyphAtlas::with_shared_fonts(font_size, font, fonts.clone());
+        let tab_font = std::sync::Arc::new(GlyphAtlas::load_builtin_font(TAB_FONT_SIZE));
+        let tab_atlas = GlyphAtlas::with_shared_fonts(TAB_FONT_SIZE, tab_font, fonts);
 
         Self {
             device,
@@ -502,6 +484,7 @@ impl GpuDrawer {
         content_y_offset: f32,
         title_bar_height: f32,
         header_opacity: f32,
+        unfocused_tint: [f32; 4],
     ) {
         if self.surface_dirty {
             self.surface_dirty = false;
@@ -1086,6 +1069,27 @@ impl GpuDrawer {
                     pass.set_vertex_buffer(0, coaching_buffer.slice(..));
                     pass.draw(0..coaching_verts.len() as u32, 0..1);
                 }
+            }
+
+            // Pass 5: wash the whole window while another one holds focus. A
+            // colour reads as "not this one" at a glance; a plain dim only
+            // reads as "harder to see".
+            if unfocused_tint[3] > 0.0 {
+                let screen_w = self.surface_config.width as f32;
+                let screen_h = self.surface_config.height as f32;
+                let mut tint_verts: Vec<BgVertex> = Vec::new();
+                push_bg_rect(&mut tint_verts, 0.0, 0.0, screen_w, screen_h, unfocused_tint);
+                let tint_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("unfocused_tint_vb"),
+                    contents: bytemuck::cast_slice(&tint_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                // bg, not overlay: the overlay shader cuts alpha to a third
+                // for the break screen, which would swallow the tint.
+                pass.set_pipeline(&self.bg_pipeline);
+                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                pass.set_vertex_buffer(0, tint_buffer.slice(..));
+                pass.draw(0..tint_verts.len() as u32, 0..1);
             }
         }
 

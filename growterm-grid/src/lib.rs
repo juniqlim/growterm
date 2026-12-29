@@ -152,6 +152,8 @@ impl Grid {
                 }
             }
             TerminalCommand::Bell => {}
+            // The grid holds no answer; the reader writes one back.
+            TerminalCommand::RequestCursorPosition => {}
             TerminalCommand::ShowCursor => self.cursor_visible = true,
             TerminalCommand::HideCursor => self.cursor_visible = false,
             TerminalCommand::DeleteChars(n) => self.delete_chars(*n),
@@ -237,16 +239,11 @@ impl Grid {
             self.cells.resize(new_rows, vec![Cell::default(); new_cols]);
         }
 
-        // Adjust scrollback row widths
-        for row in &mut self.scrollback {
-            row.resize(new_cols, Cell::default());
-        }
-
         self.cols = new_cols;
         self.rows = new_rows;
-        self.cursor_row = self.cursor_row.min(self.rows - 1);
-        self.cursor_col = self.cursor_col.min(self.cols - 1);
-        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+        // Rows restored from scrollback during expansion keep their old width,
+        // so this also normalizes every row to the new column count.
+        self.fit_to_size();
         // Reset scroll region on resize
         self.scroll_region_top = 0;
         self.scroll_region_bottom = self.rows;
@@ -437,8 +434,23 @@ impl Grid {
             self.scrollback = saved.scrollback;
             self.scroll_offset = saved.scroll_offset;
             self.cursor_visible = saved.cursor_visible;
+            // The window may have been resized while the alt screen was up, so
+            // what was saved is the wrong shape for the grid it returns to.
+            self.fit_to_size();
         }
         self.in_alt_screen = false;
+    }
+
+    /// Force cells, scrollback and the cursor back inside `rows` x `cols`.
+    fn fit_to_size(&mut self) {
+        self.cells
+            .resize(self.rows, vec![Cell::default(); self.cols]);
+        for row in self.cells.iter_mut().chain(self.scrollback.iter_mut()) {
+            row.resize(self.cols, Cell::default());
+        }
+        self.cursor_row = self.cursor_row.min(self.rows - 1);
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }
 
     fn insert_lines(&mut self, n: u16) {
@@ -576,7 +588,10 @@ impl Grid {
                 }
             }
             1 => {
-                for col in 0..=self.cursor_col {
+                // The cursor sits one past the last column while a wrap is
+                // pending, and that column does not exist.
+                let end = (self.cursor_col + 1).min(self.cols);
+                for col in 0..end {
                     self.cells[row][col] = blank;
                 }
             }
@@ -616,6 +631,12 @@ impl Grid {
                         self.cells[row][col] = blank;
                     }
                 }
+            }
+            3 => {
+                // `clear` ends with this. Erasing the screen alone leaves the
+                // whole session one scroll away, which is not what it means.
+                self.scrollback.clear();
+                self.scroll_offset = 0;
             }
             _ => {}
         }

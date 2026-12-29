@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::lock::LockRecover;
+
 #[cfg(test)]
 const DEFAULT_WORK_SECS: u64 = 25 * 60;
 #[cfg(test)]
@@ -59,7 +61,7 @@ impl Pomodoro {
             self.phase = Phase::Idle;
             self.started_at = None;
             self.scrollback_snapshot.clear();
-            *self.ai_response.lock().unwrap() = None;
+            *self.ai_response.lock_recover() = None;
         }
     }
 
@@ -90,11 +92,24 @@ impl Pomodoro {
             self.phase = Phase::Working;
             self.started_at = Some(now);
             self.scrollback_snapshot.clear();
-            *self.ai_response.lock().unwrap() = None;
+            *self.ai_response.lock_recover() = None;
             for &(tab_idx, sb_len) in tab_scrollback_lens {
                 self.scrollback_snapshot.insert(tab_idx, sb_len);
             }
         }
+    }
+
+    /// Start the work timer over from the beginning, whatever phase it was in.
+    pub fn reset(&mut self, tab_scrollback_lens: &[(u64, usize)]) {
+        self.reset_at(Instant::now(), tab_scrollback_lens);
+    }
+
+    fn reset_at(&mut self, now: Instant, tab_scrollback_lens: &[(u64, usize)]) {
+        if !self.enabled {
+            return;
+        }
+        self.phase = Phase::Idle;
+        self.on_input_at(now, tab_scrollback_lens);
     }
 
     /// Called periodically. Transitions state if time elapsed.
@@ -137,7 +152,7 @@ impl Pomodoro {
 
     /// Set the AI coaching response from the background thread handle.
     pub fn set_ai_response(&self, lines: Vec<String>) {
-        *self.ai_response.lock().unwrap() = Some(lines);
+        *self.ai_response.lock_recover() = Some(lines);
     }
 
     /// Get a clone of the Arc for the background thread to write into.
@@ -149,7 +164,7 @@ impl Pomodoro {
         if !self.coaching || self.phase != Phase::Break {
             return None;
         }
-        let guard = self.ai_response.lock().unwrap();
+        let guard = self.ai_response.lock_recover();
         if let Some(ref lines) = *guard {
             let mut result = vec!["[Coaching]".to_string(), String::new()];
             result.extend(lines.iter().cloned());
@@ -174,18 +189,21 @@ impl Pomodoro {
         }
         let started = self.started_at?;
         let elapsed = now.duration_since(started).as_secs();
+        // Linux has no menu bar to tick, so coaching shows itself here or
+        // nowhere at all.
+        let coaching_mark = if self.coaching { " \u{1F9E0}" } else { "" };
         match self.phase {
             Phase::Working => {
                 let remaining = self.work_secs.saturating_sub(elapsed);
                 let m = remaining / 60;
                 let s = remaining % 60;
-                Some(format!("\u{1F345} {m:02}:{s:02}"))
+                Some(format!("\u{1F345} {m:02}:{s:02}{coaching_mark}"))
             }
             Phase::Break => {
                 let remaining = self.break_secs.saturating_sub(elapsed);
                 let m = remaining / 60;
                 let s = remaining % 60;
-                Some(format!("\u{2615} {m:02}:{s:02}"))
+                Some(format!("\u{2615} {m:02}:{s:02}{coaching_mark}"))
             }
             Phase::Idle => None,
         }
@@ -223,7 +241,7 @@ pub fn spawn_ai_coaching(
         {
             Ok(c) => c,
             Err(e) => {
-                *ai_response.lock().unwrap() = Some(vec![format!("AI 호출 실패: {e}")]);
+                *ai_response.lock_recover() = Some(vec![format!("AI 호출 실패: {e}")]);
                 return;
             }
         };
@@ -238,20 +256,31 @@ pub fn spawn_ai_coaching(
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let msg = if stderr.trim().is_empty() {
-                    format!("AI 호출 실패: exit code {}", output.status)
-                } else {
-                    format!("AI 호출 실패: {}", stderr.trim())
-                };
-                vec![msg]
+                vec![failure_message(&stderr, &format!("exit code {}", output.status))]
             }
             Err(e) => {
                 vec![format!("AI 호출 실패: {e}")]
             }
         };
         save_coaching_file(&coaching_dir(), &lines);
-        *ai_response.lock().unwrap() = Some(lines);
+        *ai_response.lock_recover() = Some(lines);
     });
+}
+
+/// Characters of stderr kept in a failure message.
+const MAX_ERROR_CHARS: usize = 200;
+
+/// A failing command can dump an entire minified bundle to stderr — running
+/// claude under an unsupported Node version does exactly that — so keep only
+/// the first line and cap its length.
+fn failure_message(stderr: &str, status_text: &str) -> String {
+    let first_line = stderr.trim().lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return format!("AI 호출 실패: {status_text}");
+    }
+    let kept: String = first_line.chars().take(MAX_ERROR_CHARS).collect();
+    let ellipsis = if first_line.chars().count() > MAX_ERROR_CHARS { "…" } else { "" };
+    format!("AI 호출 실패: {kept}{ellipsis}")
 }
 
 fn find_claude_path() -> String {
@@ -513,6 +542,45 @@ mod tests {
         assert!(text.contains("24:30"));
     }
 
+    /// Linux has no menu to tick, so the title is the only place coaching can
+    /// show itself.
+    #[test]
+    fn display_text_marks_coaching_while_working() {
+        let mut p = enabled_pomodoro();
+        let now = Instant::now();
+        p.on_input_at(now, &[(0, 0)]);
+        p.set_coaching(true);
+
+        let text = p.display_text_at(now + Duration::from_secs(30)).unwrap();
+        assert!(text.contains('\u{1F9E0}'), "expected the coaching mark in {text:?}"); // 🧠
+    }
+
+    #[test]
+    fn display_text_drops_the_mark_when_coaching_is_off() {
+        let mut p = enabled_pomodoro();
+        let now = Instant::now();
+        p.on_input_at(now, &[(0, 0)]);
+        p.set_coaching(false);
+
+        let text = p.display_text_at(now + Duration::from_secs(30)).unwrap();
+        assert!(!text.contains('\u{1F9E0}'), "did not expect the coaching mark in {text:?}");
+        assert!(text.contains("24:30"));
+    }
+
+    #[test]
+    fn display_text_marks_coaching_during_break() {
+        let mut p = enabled_pomodoro();
+        let now = Instant::now();
+        p.on_input_at(now, &[(0, 0)]);
+        p.set_coaching(true);
+
+        let break_start = now + Duration::from_secs(DEFAULT_WORK_SECS);
+        p.tick_at(break_start);
+
+        let text = p.display_text_at(break_start + Duration::from_secs(15)).unwrap();
+        assert!(text.contains('\u{1F9E0}'), "expected the coaching mark in {text:?}");
+    }
+
     #[test]
     fn display_text_during_break() {
         let mut p = enabled_pomodoro();
@@ -667,4 +735,71 @@ mod tests {
         let cmd = "claude -p";
         assert_eq!(replace_bare_claude(cmd, "claude"), cmd);
     }
+
+    #[test]
+    fn failure_message_falls_back_to_status_when_stderr_empty() {
+        assert_eq!(failure_message("   ", "exit code 1"), "AI 호출 실패: exit code 1");
+    }
+
+    #[test]
+    fn failure_message_keeps_short_stderr() {
+        assert_eq!(failure_message("command not found", "exit code 127"), "AI 호출 실패: command not found");
+    }
+
+    #[test]
+    fn failure_message_keeps_only_first_line() {
+        assert_eq!(failure_message("보이는 줄\n숨은 줄\n또 숨은 줄", "exit code 1"), "AI 호출 실패: 보이는 줄");
+    }
+
+    #[test]
+    fn failure_message_truncates_a_very_long_line() {
+        // A wrong Node version makes claude dump its whole minified bundle.
+        let msg = failure_message(&"x".repeat(100_000), "exit code 1");
+        assert!(msg.starts_with("AI 호출 실패: xxx"));
+        assert!(msg.ends_with('…'));
+        assert_eq!(msg.chars().count(), "AI 호출 실패: ".chars().count() + MAX_ERROR_CHARS + 1);
+    }
+
+    #[test]
+    fn reset_starts_the_work_timer_over() {
+        let mut p = enabled_pomodoro();
+        let now = Instant::now();
+        p.on_input_at(now, &[(0, 10)]);
+
+        let later = now + Duration::from_secs(20 * 60);
+        p.reset_at(later, &[(0, 90)]);
+
+        assert_eq!(p.phase(), Phase::Working);
+        let text = p.display_text_at(later).unwrap();
+        assert!(text.contains("25:00"), "expected a full work timer in {text:?}");
+        assert_eq!(p.scrollback_snapshot[&0], 90, "the new cycle watches from here");
+    }
+
+    #[test]
+    fn reset_during_break_goes_back_to_working() {
+        let mut p = enabled_pomodoro();
+        let now = Instant::now();
+        p.on_input_at(now, &[(0, 0)]);
+        let break_start = now + Duration::from_secs(DEFAULT_WORK_SECS);
+        p.tick_at(break_start);
+        p.set_ai_response(vec!["지난 사이클 코칭".to_string()]);
+        assert!(p.is_input_blocked());
+
+        p.reset_at(break_start + Duration::from_secs(10), &[(0, 5)]);
+
+        assert_eq!(p.phase(), Phase::Working);
+        assert!(!p.is_input_blocked(), "typing should be allowed again");
+        assert!(p.coaching_lines().is_none(), "the old coaching should be gone");
+    }
+
+    #[test]
+    fn reset_ignored_when_disabled() {
+        let mut p = Pomodoro::new(DEFAULT_WORK_SECS, DEFAULT_BREAK_SECS);
+
+        p.reset_at(Instant::now(), &[(0, 10)]);
+
+        assert_eq!(p.phase(), Phase::Idle);
+        assert!(p.scrollback_snapshot.is_empty());
+    }
+
 }

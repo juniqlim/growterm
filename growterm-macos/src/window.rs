@@ -63,6 +63,10 @@ impl MacWindow {
         Self { ns_window, view }
     }
 
+    /// The menu bar already carries the toggles here, so nothing watches the
+    /// config file yet.
+    pub fn watch_config(&self, _path: std::path::PathBuf, _reset_path: std::path::PathBuf) {}
+
     pub fn set_sender(&self, sender: Sender<AppEvent>) {
         self.view.set_sender(sender);
     }
@@ -133,6 +137,9 @@ impl MacWindow {
             }
         });
     }
+
+    /// Only Linux needs this — there Ctrl+C doubles as copy and SIGINT.
+    pub fn set_has_selection(&self, _has_selection: bool) {}
 
     pub fn set_pomodoro_checked(&self, checked: bool) {
         set_view_menu_item_checked(0, checked);

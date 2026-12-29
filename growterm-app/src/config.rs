@@ -108,10 +108,10 @@ pub struct Config {
     pub font_size: f32,
     #[serde(default)]
     pub pomodoro: bool,
-    #[serde(default = "default_pomodoro_work_minutes")]
-    pub pomodoro_work_minutes: u64,
-    #[serde(default = "default_pomodoro_break_minutes")]
-    pub pomodoro_break_minutes: u64,
+    #[serde(default = "default_pomodoro_work_seconds")]
+    pub pomodoro_work_seconds: u64,
+    #[serde(default = "default_pomodoro_break_seconds")]
+    pub pomodoro_break_seconds: u64,
     #[serde(default)]
     pub response_timer: bool,
     #[serde(default = "default_true")]
@@ -120,6 +120,10 @@ pub struct Config {
     pub transparent_tab_bar: bool,
     #[serde(default = "default_header_opacity")]
     pub header_opacity: f32,
+    #[serde(default = "default_unfocused_tint")]
+    pub unfocused_tint: f32,
+    #[serde(default = "default_unfocused_tint_color")]
+    pub unfocused_tint_color: String,
     #[serde(default)]
     pub coaching_command: Option<String>,
     #[serde(default)]
@@ -142,20 +146,48 @@ fn default_font_size() -> f32 {
     32.0
 }
 
-fn default_pomodoro_work_minutes() -> u64 {
-    25
+fn default_pomodoro_work_seconds() -> u64 {
+    25 * 60
 }
 
-fn default_pomodoro_break_minutes() -> u64 {
-    3
+fn default_pomodoro_break_seconds() -> u64 {
+    3 * 60
 }
 
 fn default_header_opacity() -> f32 {
     0.8
 }
 
+/// How far an unfocused window is dimmed, 0.0 (off) to 1.0 (the tint colour).
+fn default_unfocused_tint() -> f32 {
+    0.1
+}
+
+/// What an unfocused window is washed with. A colour reads as "not this one"
+/// at a glance, where a plain dim only reads as "harder to see".
+fn default_unfocused_tint_color() -> String {
+    "#cc0000".to_string()
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn parse_hex_rgb(text: &str) -> Option<[f32; 3]> {
+    let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+    let width = match hex.len() {
+        3 => 1,
+        6 => 2,
+        _ => return None,
+    };
+    let mut rgb = [0.0f32; 3];
+    for (i, slot) in rgb.iter_mut().enumerate() {
+        let part = &hex[i * width..(i + 1) * width];
+        let value = u8::from_str_radix(part, 16).ok()?;
+        let max = if width == 1 { 15.0 } else { 255.0 };
+        *slot = value as f32 / max;
+    }
+    Some(rgb)
 }
 
 impl Default for Config {
@@ -164,12 +196,14 @@ impl Default for Config {
             font_family: default_font_family(),
             font_size: default_font_size(),
             pomodoro: false,
-            pomodoro_work_minutes: default_pomodoro_work_minutes(),
-            pomodoro_break_minutes: default_pomodoro_break_minutes(),
+            pomodoro_work_seconds: default_pomodoro_work_seconds(),
+            pomodoro_break_seconds: default_pomodoro_break_seconds(),
             response_timer: false,
             coaching: true,
             transparent_tab_bar: false,
             header_opacity: default_header_opacity(),
+            unfocused_tint: default_unfocused_tint(),
+            unfocused_tint_color: default_unfocused_tint_color(),
             coaching_command: None,
             copy_mode_keys: CopyModeKeys::default(),
             window_width: None,
@@ -198,8 +232,14 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(home).join(".config").join("growterm")
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+/// Touched by `growterm --reset pomodoro`. Running windows watch it, so the
+/// desktop's menu can reset a timer it cannot talk to.
+pub fn pomodoro_reset_path() -> PathBuf {
+    config_dir().join("pomodoro-reset")
 }
 
 impl Config {
@@ -227,8 +267,41 @@ impl Config {
 
     fn load_from_file(path: &std::path::Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(contents) => toml::from_str(&contents).unwrap_or_default(),
+            Ok(contents) => Self::parse_str(&contents),
             Err(_) => Self::default(),
+        }
+    }
+
+    fn parse_str(contents: &str) -> Self {
+        let mut config: Config = toml::from_str(contents).unwrap_or_default();
+        config.adopt_legacy_minutes(contents);
+        config
+    }
+
+    /// The pomodoro durations were once written in minutes. Serde skips keys it
+    /// no longer knows, so a config still in that form would quietly fall back
+    /// to the defaults — read them here and carry them across. Saving writes
+    /// only the seconds form, so the old keys drop out on their own.
+    fn adopt_legacy_minutes(&mut self, contents: &str) {
+        let Ok(value) = contents.parse::<toml::Value>() else {
+            return;
+        };
+        let minutes = |key: &str| {
+            value
+                .get(key)
+                .and_then(toml::Value::as_integer)
+                .filter(|m| *m >= 0)
+                .map(|m| m as u64 * 60)
+        };
+        if value.get("pomodoro_work_seconds").is_none() {
+            if let Some(secs) = minutes("pomodoro_work_minutes") {
+                self.pomodoro_work_seconds = secs;
+            }
+        }
+        if value.get("pomodoro_break_seconds").is_none() {
+            if let Some(secs) = minutes("pomodoro_break_minutes") {
+                self.pomodoro_break_seconds = secs;
+            }
         }
     }
 
@@ -250,12 +323,14 @@ impl Config {
             font_family: default_font_family(),
             font_size: default_font_size(),
             pomodoro: read_bool("pomodoro_enabled", false),
-            pomodoro_work_minutes: default_pomodoro_work_minutes(),
-            pomodoro_break_minutes: default_pomodoro_break_minutes(),
+            pomodoro_work_seconds: default_pomodoro_work_seconds(),
+            pomodoro_break_seconds: default_pomodoro_break_seconds(),
             response_timer: read_bool("response_timer_enabled", false),
             coaching: read_bool("coaching_enabled", true),
             transparent_tab_bar: read_bool("transparent_tab_bar", false),
             header_opacity: default_header_opacity(),
+            unfocused_tint: default_unfocused_tint(),
+            unfocused_tint_color: default_unfocused_tint_color(),
             coaching_command: None,
             copy_mode_keys: CopyModeKeys::default(),
             window_width: None,
@@ -263,6 +338,28 @@ impl Config {
             window_x: None,
             window_y: None,
         }
+    }
+
+    /// The tint colour as linear-ish 0..1 components, falling back to the
+    /// default when the config carries something unreadable.
+    pub fn unfocused_tint_rgb(&self) -> [f32; 3] {
+        parse_hex_rgb(&self.unfocused_tint_color)
+            .or_else(|| parse_hex_rgb(&default_unfocused_tint_color()))
+            .unwrap_or([0.0, 0.0, 0.0])
+    }
+
+    /// Flip one of the settings the desktop's menu offers. Unknown names are
+    /// refused rather than guessed at, so a typo in the .desktop file shows up.
+    pub fn toggle(&mut self, name: &str) -> bool {
+        let field = match name {
+            "pomodoro" => &mut self.pomodoro,
+            "coaching" => &mut self.coaching,
+            "response-timer" => &mut self.response_timer,
+            "transparent-tab-bar" => &mut self.transparent_tab_bar,
+            _ => return false,
+        };
+        *field = !*field;
+        true
     }
 
     pub fn save(&self) {
@@ -448,16 +545,22 @@ window_y = 50
     #[test]
     fn pomodoro_time_defaults() {
         let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.pomodoro_work_minutes, 25);
-        assert_eq!(config.pomodoro_break_minutes, 3);
+        assert_eq!(config.pomodoro_work_seconds, 25 * 60);
+        assert_eq!(config.pomodoro_break_seconds, 3 * 60);
     }
 
     #[test]
     fn pomodoro_time_custom() {
-        let toml = "pomodoro_work_minutes = 50\npomodoro_break_minutes = 10\n";
+        let toml = "pomodoro_work_seconds = 3000\npomodoro_break_seconds = 600\n";
         let config: Config = toml::from_str(toml).unwrap();
-        assert_eq!(config.pomodoro_work_minutes, 50);
-        assert_eq!(config.pomodoro_break_minutes, 10);
+        assert_eq!(config.pomodoro_work_seconds, 3000);
+        assert_eq!(config.pomodoro_break_seconds, 600);
+    }
+
+    #[test]
+    fn pomodoro_break_accepts_under_a_minute() {
+        let config: Config = toml::from_str("pomodoro_break_seconds = 10\n").unwrap();
+        assert_eq!(config.pomodoro_break_seconds, 10);
     }
 
     #[test]
@@ -476,7 +579,7 @@ window_y = 50
 
         let mut config = Config::default();
         config.pomodoro = true;
-        config.pomodoro_work_minutes = 2;
+        config.pomodoro_work_seconds = 120;
         config.coaching_command = Some("claude -p".to_string());
         config.window_x = Some(100.0);
         config.window_y = Some(50.0);
@@ -492,11 +595,160 @@ window_y = 50
 
         // Verify all fields survived
         let final_config: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(final_config.pomodoro_work_minutes, 2);
+        assert_eq!(final_config.pomodoro_work_seconds, 120);
         assert_eq!(final_config.coaching_command, Some("claude -p".to_string()));
         assert!(final_config.transparent_tab_bar);
         assert_eq!(final_config.window_x, Some(100.0));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unfocused_tint_tests {
+    use super::*;
+
+    #[test]
+    fn unfocused_tint_defaults_to_a_visible_wash() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.unfocused_tint, 0.1);
+    }
+
+    #[test]
+    fn unfocused_tint_is_configurable() {
+        let config: Config = toml::from_str("unfocused_tint = 0.4\n").unwrap();
+        assert_eq!(config.unfocused_tint, 0.4);
+    }
+
+    #[test]
+    fn unfocused_tint_can_be_turned_off() {
+        let config: Config = toml::from_str("unfocused_tint = 0.0\n").unwrap();
+        assert_eq!(config.unfocused_tint, 0.0);
+    }
+
+    #[test]
+    fn unfocused_tint_colour_defaults_to_red() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.unfocused_tint_color, "#cc0000");
+    }
+
+    #[test]
+    fn unfocused_tint_colour_is_configurable() {
+        let config: Config = toml::from_str("unfocused_tint_color = \"#ff8800\"\n").unwrap();
+        assert_eq!(config.unfocused_tint_rgb(), [1.0, 0x88 as f32 / 255.0, 0.0]);
+    }
+
+    #[test]
+    fn a_three_digit_colour_expands() {
+        let config: Config = toml::from_str("unfocused_tint_color = \"#f00\"\n").unwrap();
+        assert_eq!(config.unfocused_tint_rgb(), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_colour_needs_no_hash() {
+        let config: Config = toml::from_str("unfocused_tint_color = \"000000\"\n").unwrap();
+        assert_eq!(config.unfocused_tint_rgb(), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn an_unreadable_colour_falls_back_to_the_default() {
+        let config: Config = toml::from_str("unfocused_tint_color = \"not a colour\"\n").unwrap();
+        assert_eq!(config.unfocused_tint_rgb(), [0.8, 0.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::*;
+
+    #[test]
+    fn a_toggle_flips_its_setting() {
+        let mut config = Config::default();
+        assert!(!config.pomodoro);
+
+        assert!(config.toggle("pomodoro"));
+
+        assert!(config.pomodoro);
+    }
+
+    #[test]
+    fn a_toggle_flips_back() {
+        let mut config = Config::default();
+
+        config.toggle("response-timer");
+        config.toggle("response-timer");
+
+        assert!(!config.response_timer);
+    }
+
+    #[test]
+    fn every_name_the_desktop_menu_uses_is_known() {
+        let mut config = Config::default();
+
+        for name in ["pomodoro", "coaching", "response-timer", "transparent-tab-bar"] {
+            assert!(config.toggle(name), "{name} should be a setting");
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_changes_nothing() {
+        let mut config = Config::default();
+        let before = config.clone();
+
+        assert!(!config.toggle("pomodoro-timer"));
+
+        assert_eq!(config, before);
+    }
+}
+
+#[cfg(test)]
+mod minutes_migration_tests {
+    use super::*;
+
+    #[test]
+    fn minutes_from_an_older_config_become_seconds() {
+        let config = Config::parse_str("pomodoro_work_minutes = 40\npomodoro_break_minutes = 7\n");
+
+        assert_eq!(config.pomodoro_work_seconds, 40 * 60);
+        assert_eq!(config.pomodoro_break_seconds, 7 * 60);
+    }
+
+    #[test]
+    fn seconds_win_when_a_config_carries_both() {
+        let config = Config::parse_str(
+            "pomodoro_work_minutes = 40\npomodoro_work_seconds = 90\n",
+        );
+
+        assert_eq!(config.pomodoro_work_seconds, 90);
+    }
+
+    #[test]
+    fn each_duration_migrates_on_its_own() {
+        let config = Config::parse_str(
+            "pomodoro_work_seconds = 90\npomodoro_break_minutes = 7\n",
+        );
+
+        assert_eq!(config.pomodoro_work_seconds, 90);
+        assert_eq!(config.pomodoro_break_seconds, 7 * 60);
+    }
+
+    #[test]
+    fn a_config_without_either_keeps_the_defaults() {
+        let config = Config::parse_str("font_size = 20.0\n");
+
+        assert_eq!(config.pomodoro_work_seconds, 25 * 60);
+        assert_eq!(config.pomodoro_break_seconds, 3 * 60);
+    }
+
+    /// Saving writes only the seconds form, so the old keys disappear the first
+    /// time anything is toggled.
+    #[test]
+    fn saving_a_migrated_config_drops_the_minutes_keys() {
+        let config = Config::parse_str("pomodoro_work_minutes = 40\n");
+
+        let written = toml::to_string(&config).unwrap();
+
+        assert!(written.contains("pomodoro_work_seconds = 2400"));
+        assert!(!written.contains("minutes"));
     }
 }

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::lock::LockRecover;
+
 use growterm_grid::Grid;
 use crate::platform::MacWindow;
 use growterm_pty::PtyWriter;
@@ -50,6 +52,21 @@ pub struct TabManager {
 pub struct TabBarInfo {
     pub titles: Vec<String>,
     pub active_index: usize,
+}
+
+/// Tab label: the switch-shortcut hint for tabs 1-9, plus the response timer.
+/// `prefix` comes from the platform layer, which owns the key convention.
+fn tab_title(index: usize, prefix: &str, timer_text: Option<&str>) -> String {
+    let num = index + 1;
+    let label = if num <= 9 {
+        format!("{prefix}{num}")
+    } else {
+        num.to_string()
+    };
+    match timer_text {
+        Some(timer) => format!("{label} {timer}"),
+        None => label,
+    }
 }
 
 fn vt_capture_path_from_env_with(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -102,6 +119,17 @@ pub fn content_y_offset(
     } else {
         tab_bar_h
     }
+}
+
+fn rows_below_bars(
+    show_tab_bar: bool,
+    screen_h: u32,
+    cell_h: f32,
+    tab_bar_h: f32,
+    title_bar_h: f32,
+) -> u16 {
+    let y_off = content_y_offset(show_tab_bar, tab_bar_h, title_bar_h, false);
+    ((screen_h as f32 - y_off) / cell_h).floor().max(1.0) as u16
 }
 
 impl TabManager {
@@ -204,8 +232,19 @@ impl TabManager {
     /// Terminal rows adjusted for title/tab bar offsets.
     /// Always uses has_scrollback=false so PTY row count stays stable.
     pub fn term_rows(&self, screen_h: u32, cell_h: f32, tab_bar_h: f32, title_bar_h: f32) -> u16 {
-        let y_off = content_y_offset(self.show_tab_bar(), tab_bar_h, title_bar_h, false);
-        ((screen_h as f32 - y_off) / cell_h).floor().max(1.0) as u16
+        rows_below_bars(self.show_tab_bar(), screen_h, cell_h, tab_bar_h, title_bar_h)
+    }
+
+    /// Rows for a layout whose tab bar is showing, even if it is not showing
+    /// yet — the tab about to be added is what makes it appear.
+    pub fn term_rows_with_tab_bar(
+        &self,
+        screen_h: u32,
+        cell_h: f32,
+        tab_bar_h: f32,
+        title_bar_h: f32,
+    ) -> u16 {
+        rows_below_bars(true, screen_h, cell_h, tab_bar_h, title_bar_h)
     }
 
     /// Y pixel offset for mouse events — mirrors renderer y_off logic.
@@ -260,17 +299,11 @@ impl TabManager {
                 .iter()
                 .enumerate()
                 .map(|(idx, tab)| {
-                    let num = idx + 1;
-                    let label = if num <= 9 {
-                        format!("⌘{}", num)
-                    } else {
-                        format!("{}", num)
-                    };
-                    if let Some(timer_text) = tab.response_timer.display_text() {
-                        format!("{} {}", label, timer_text)
-                    } else {
-                        label
-                    }
+                    tab_title(
+                        idx,
+                        crate::platform::TAB_SHORTCUT_PREFIX,
+                        tab.response_timer.display_text().as_deref(),
+                    )
                 })
                 .collect(),
             active_index: self.active,
@@ -376,19 +409,27 @@ fn start_io_thread(
                         let _ = file.write_all(&buf[..n]);
                         let _ = file.flush();
                     }
-                    *last_pty_output_at.lock().unwrap() = Some(Instant::now());
+                    *last_pty_output_at.lock_recover() = Some(Instant::now());
                     pending_queries.extend_from_slice(&buf[..n]);
                     let controls = extract_terminal_controls(&mut pending_queries);
 
                     let mut responses = Vec::new();
-                    let mut state = terminal.lock().unwrap();
+                    let mut state = terminal.lock_recover();
                     let commands = state.vt_parser.parse(&buf[..n]);
                     for cmd in &commands {
                         state.grid.apply(cmd);
                         kitty_keyboard_state.apply_terminal_command(cmd);
-                    }
-                    if state.grid.scroll_offset() == 0 {
-                        state.grid.reset_scroll();
+                        // Answer where the cursor is now, mid-stream. Waiting
+                        // until the read is applied would report wherever the
+                        // rest of the output left it.
+                        if *cmd == TerminalCommand::RequestCursorPosition {
+                            responses.push(encode_terminal_query_response(
+                                TerminalQuery::CursorPositionReport,
+                                state.grid.cursor_pos(),
+                                kitty_keyboard_state.current_flags(),
+                                state.palette,
+                            ));
+                        }
                     }
                     let cursor = state.grid.cursor_pos();
                     for control in controls {
@@ -401,6 +442,11 @@ fn start_io_thread(
                                     state.palette,
                                 );
                                 responses.push(response);
+                            }
+                            TerminalControl::SetClipboard(text) => {
+                                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                    let _ = clipboard.set_text(text);
+                                }
                             }
                             TerminalControl::KittyKeyboardPush(_)
                             | TerminalControl::KittyKeyboardPop(_)
@@ -481,9 +527,10 @@ enum TerminalQuery {
     RequestStatusStringSgr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TerminalControl {
     Query(TerminalQuery),
+    SetClipboard(String),
     KittyKeyboardPush(u16),
     KittyKeyboardPop(u16),
     KittyKeyboardSet(u16, u8),
@@ -583,11 +630,6 @@ fn extract_terminal_controls(pending: &mut Vec<u8>) -> Vec<TerminalControl> {
         }
 
         let rest = &pending[i..];
-        if rest.starts_with(b"\x1b[6n") {
-            controls.push(TerminalControl::Query(TerminalQuery::CursorPositionReport));
-            i += 4;
-            continue;
-        }
         if rest.starts_with(b"\x1b[?2026h") {
             controls.push(TerminalControl::SyncOutputBegin);
             i += 8;
@@ -703,6 +745,22 @@ fn extract_terminal_controls(pending: &mut Vec<u8>) -> Vec<TerminalControl> {
             i += 7;
             continue;
         }
+        if rest.starts_with(b"\x1b]52;") {
+            match find_osc_terminator(rest) {
+                Some((terminator_index, terminator_len)) => {
+                    if let Some(text) = parse_osc_clipboard_set(&rest[5..terminator_index]) {
+                        controls.push(TerminalControl::SetClipboard(text));
+                    }
+                    i += terminator_index + terminator_len;
+                    continue;
+                }
+                None => {
+                    keep_from = Some(i);
+                    break;
+                }
+            }
+        }
+
         if rest.starts_with(b"\x1b]10;") || rest.starts_with(b"\x1b]11;") {
             match parse_osc_default_color_control(rest) {
                 SequenceParse::Matched(control, consumed) => {
@@ -769,7 +827,6 @@ fn is_known_control_prefix(rest: &[u8]) -> bool {
         b"\x1b[?1003l".as_slice(),
         b"\x1b[?1006h".as_slice(),
         b"\x1b[?1006l".as_slice(),
-        b"\x1b[6n".as_slice(),
         b"\x1b[?u".as_slice(),
         b"\x1b[c".as_slice(),
         b"\x1b[>c".as_slice(),
@@ -784,7 +841,51 @@ fn is_known_control_prefix(rest: &[u8]) -> bool {
     .any(|pat| pat.starts_with(rest))
         || b"\x1b]10;".starts_with(rest)
         || b"\x1b]11;".starts_with(rest)
+        || b"\x1b]52;".starts_with(rest)
         || is_kitty_keyboard_control_prefix(rest)
+}
+
+/// Parse an OSC 52 payload (`<targets>;<data>`) into the clipboard text to set.
+/// Returns `None` for read requests (`?`) or malformed/undecodable data, so the
+/// caller consumes the sequence without changing the clipboard.
+fn parse_osc_clipboard_set(payload: &[u8]) -> Option<String> {
+    let sep = payload.iter().position(|&b| b == b';')?;
+    let data = &payload[sep + 1..];
+    if data == b"?" {
+        return None;
+    }
+    let bytes = base64_decode(data)?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Decode standard base64 (alphabet `A-Za-z0-9+/`). Padding and whitespace are
+/// ignored. Returns `None` on any invalid character.
+fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &c in input {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        buf = (buf << 6) | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1296,18 +1397,40 @@ mod tests {
         mgr.add_tab(dummy_tab());
 
         let info = mgr.tab_bar_info();
-        assert_eq!(info.titles, vec!["⌘1", "⌘2"]);
+        let p = crate::platform::TAB_SHORTCUT_PREFIX;
+        assert_eq!(info.titles, vec![format!("{p}1"), format!("{p}2")]);
         assert_eq!(info.active_index, 1);
+    }
+
+    // The shortcut prefix differs per platform, so tab_title takes it as an
+    // argument. Both platforms' labels are then verified on any machine.
+    #[test]
+    fn tab_title_prefixes_first_nine_tabs() {
+        assert_eq!(tab_title(0, "⌘", None), "⌘1");
+        assert_eq!(tab_title(0, "Alt", None), "Alt1");
+        assert_eq!(tab_title(8, "⌘", None), "⌘9");
+        assert_eq!(tab_title(8, "Alt", None), "Alt9");
+    }
+
+    #[test]
+    fn tab_title_omits_prefix_past_ninth_tab() {
+        assert_eq!(tab_title(9, "⌘", None), "10");
+        assert_eq!(tab_title(9, "Alt", None), "10");
+    }
+
+    #[test]
+    fn tab_title_appends_timer_text() {
+        assert_eq!(tab_title(0, "Alt", Some("1.2s")), "Alt1 1.2s");
+        assert_eq!(tab_title(9, "⌘", Some("3s")), "10 3s");
     }
 
     #[test]
     fn extract_terminal_queries_detects_known_queries() {
-        let mut pending = b"\x1b[6n\x1b[?u\x1b[c\x1b[>0c".to_vec();
+        let mut pending = b"\x1b[?u\x1b[c\x1b[>0c".to_vec();
         let controls = extract_terminal_controls(&mut pending);
         assert_eq!(
             controls,
             vec![
-                TerminalControl::Query(TerminalQuery::CursorPositionReport),
                 TerminalControl::Query(TerminalQuery::KittyKeyboardQuery),
                 TerminalControl::Query(TerminalQuery::PrimaryDeviceAttributes),
                 TerminalControl::Query(TerminalQuery::SecondaryDeviceAttributes),
@@ -1318,10 +1441,20 @@ mod tests {
 
     #[test]
     fn extract_terminal_queries_keeps_partial_sequence() {
-        let mut pending = b"\x1b[6".to_vec();
+        let mut pending = b"\x1b[>".to_vec();
         let controls = extract_terminal_controls(&mut pending);
         assert!(controls.is_empty());
-        assert_eq!(pending, b"\x1b[6");
+        assert_eq!(pending, b"\x1b[>");
+    }
+
+    #[test]
+    fn the_cursor_query_is_left_to_the_parser_to_keep_it_in_order() {
+        // Answering it here would report where the cursor ended up after the
+        // whole read, not where it was when the query came through.
+        let mut pending = b"\x1b[6n".to_vec();
+        let controls = extract_terminal_controls(&mut pending);
+        assert!(controls.is_empty());
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -1336,6 +1469,52 @@ mod tests {
             ]
         );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn extract_terminal_controls_detects_osc52_set_clipboard_with_bel() {
+        // "hello" base64 = aGVsbG8=
+        let mut pending = b"\x1b]52;c;aGVsbG8=\x07".to_vec();
+        let controls = extract_terminal_controls(&mut pending);
+        assert_eq!(
+            controls,
+            vec![TerminalControl::SetClipboard("hello".to_string())]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn extract_terminal_controls_detects_osc52_set_clipboard_with_st() {
+        let mut pending = b"\x1b]52;c;aGVsbG8=\x1b\\".to_vec();
+        let controls = extract_terminal_controls(&mut pending);
+        assert_eq!(
+            controls,
+            vec![TerminalControl::SetClipboard("hello".to_string())]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn extract_terminal_controls_ignores_osc52_read_request() {
+        let mut pending = b"\x1b]52;c;?\x07".to_vec();
+        let controls = extract_terminal_controls(&mut pending);
+        assert!(controls.is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn extract_terminal_controls_keeps_partial_osc52() {
+        let mut pending = b"\x1b]52;c;aGVsbG8=".to_vec();
+        let controls = extract_terminal_controls(&mut pending);
+        assert!(controls.is_empty());
+        assert_eq!(pending, b"\x1b]52;c;aGVsbG8=");
+    }
+
+    #[test]
+    fn base64_decode_handles_padding() {
+        assert_eq!(base64_decode(b"aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode(b"Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(base64_decode(b"YQ==").unwrap(), b"a");
     }
 
     #[test]
@@ -1633,6 +1812,16 @@ mod tests {
         mgr.add_tab(dummy_tab());
         // title_bar + tab_bar subtracted, (600 - 60 - 30) / 20 = 25
         assert_eq!(mgr.term_rows(600, 20.0, 30.0, 60.0), 25);
+    }
+
+    #[test]
+    fn rows_for_the_tab_bar_that_is_about_to_appear() {
+        let mut mgr = TabManager::new();
+        mgr.add_tab(dummy_tab());
+        // Only one tab, so the bar is hidden — but a second tab is coming and
+        // the rows have to leave room for the bar it will bring.
+        // (600 - 30) / 20 = 28
+        assert_eq!(mgr.term_rows_with_tab_bar(600, 20.0, 30.0, 0.0), 28);
     }
 
     #[test]

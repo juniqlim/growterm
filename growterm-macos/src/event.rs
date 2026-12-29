@@ -34,6 +34,7 @@ pub enum AppEvent {
     FileDropped(Vec<String>),
     /// 뽀모도로 타이머 토글
     TogglePomodoro,
+    ResetPomodoro,
     /// 응답 타이머 토글
     ToggleResponseTimer,
     /// AI 코칭 토글
@@ -41,6 +42,8 @@ pub enum AppEvent {
     /// 반투명 탭바 토글
     ToggleTransparentTabBar,
     /// 설정 파일 리로드
+    /// 윈도우 포커스 획득/상실
+    FocusChanged(bool),
     ReloadConfig,
 }
 

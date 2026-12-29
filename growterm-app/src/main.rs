@@ -1,3 +1,4 @@
+mod lock;
 mod app;
 mod config;
 mod copy_mode;
@@ -10,6 +11,32 @@ mod selection;
 mod tab;
 mod url;
 mod zoom;
+
+/// The desktop's menu runs a command and leaves — `growterm --toggle pomodoro`,
+/// `growterm --reset pomodoro`. Each one writes a file the running windows
+/// already watch, so there is no talking to a window. This reads the word
+/// after the flag.
+fn flag_argument(flag: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    let first = args.next()?;
+    if first == flag {
+        return args.next();
+    }
+    first.strip_prefix(&format!("{flag}=")).map(str::to_string)
+}
+
+/// `growterm --reset pomodoro` touches a file the windows watch, and each one
+/// starts its work timer over.
+fn reset_pomodoro() {
+    let path = config::pomodoro_reset_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, "") {
+        eprintln!("growterm: cannot reset the pomodoro: {e}");
+        std::process::exit(1);
+    }
+}
 
 fn main() {
     // Install panic hook to log panics with backtrace to file
@@ -34,6 +61,25 @@ fn main() {
             });
         default_hook(info);
     }));
+
+    if let Some(name) = flag_argument("--reset") {
+        if name != "pomodoro" {
+            eprintln!("growterm: nothing named '{name}' can be reset");
+            std::process::exit(1);
+        }
+        reset_pomodoro();
+        return;
+    }
+
+    if let Some(name) = flag_argument("--toggle") {
+        let mut config = config::Config::load();
+        if !config.toggle(&name) {
+            eprintln!("growterm: unknown setting '{name}'");
+            std::process::exit(1);
+        }
+        config.save();
+        return;
+    }
 
     let config = config::Config::load();
     let window_size = config.window_size();

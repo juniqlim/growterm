@@ -1,3 +1,7 @@
+// Everything here is AppKit. On other platforms this compiles to an empty
+// crate so the workspace still builds and tests there.
+#![cfg(target_os = "macos")]
+
 mod delegate;
 mod dispatch;
 pub mod event;
@@ -9,6 +13,12 @@ mod window;
 pub use event::{AppEvent, KeyEventType, Modifiers};
 pub use key_convert::convert_key;
 pub use window::MacWindow;
+
+/// Tabs are switched with Cmd+1~9 here, so labels hint Cmd.
+pub const TAB_SHORTCUT_PREFIX: &str = "⌘";
+
+/// The desktop's URL handler.
+pub const URL_OPENER: &str = "open";
 
 /// 통합 테스트용 헬퍼. 프로덕션 코드에서 사용하지 않음.
 #[doc(hidden)]
@@ -132,6 +142,16 @@ fn setup_main_menu(app: &NSApplication) {
             &pomodoro_key,
         );
         view_menu.addItem(&pomodoro_item);
+
+        let reset_pomodoro_title = NSString::from_str("Reset Pomodoro");
+        let reset_pomodoro_key = NSString::from_str("");
+        let reset_pomodoro_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &reset_pomodoro_title,
+            Some(objc2::sel!(resetPomodoro:)),
+            &reset_pomodoro_key,
+        );
+        view_menu.addItem(&reset_pomodoro_item);
 
         let response_timer_title = NSString::from_str("Response Timer");
         let response_timer_key = NSString::from_str("r");

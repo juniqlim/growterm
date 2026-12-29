@@ -1,22 +1,8 @@
 use std::collections::HashMap;
-#[cfg(target_os = "macos")]
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-#[cfg(target_os = "macos")]
-use crate::renderer::GLYPH_LOG;
-
-#[cfg(target_os = "macos")]
-use core_foundation::array::CFArray;
-#[cfg(target_os = "macos")]
-use core_foundation::base::TCFType;
-#[cfg(target_os = "macos")]
-use core_foundation::string::CFString;
-#[cfg(target_os = "macos")]
-use core_text::font as ct_font;
-#[cfg(target_os = "macos")]
-use core_text::font::CTFontRef;
+use crate::platform_font::{self, FontCandidates};
 
 pub struct RasterizedGlyph {
     pub width: u32,
@@ -26,11 +12,33 @@ pub struct RasterizedGlyph {
     pub offset_y: f32,
 }
 
+/// The bold and CJK fonts cost ~200MB apiece once fontdue has parsed every
+/// glyph, and a session that draws neither Korean nor bold text never needs
+/// them. They load on first use, and every atlas in the window shares them.
+#[derive(Clone, Default)]
+pub struct LazyFonts {
+    fallback: Arc<OnceLock<fontdue::Font>>,
+    bold: Arc<OnceLock<fontdue::Font>>,
+    bold_fallback: Arc<OnceLock<fontdue::Font>>,
+}
+
+impl LazyFonts {
+    fn fallback(&self, size: f32) -> &fontdue::Font {
+        self.fallback.get_or_init(|| GlyphAtlas::load_fallback_font(size))
+    }
+
+    fn bold(&self, size: f32) -> &fontdue::Font {
+        self.bold.get_or_init(|| GlyphAtlas::load_builtin_bold_font(size))
+    }
+
+    fn bold_fallback(&self, size: f32) -> &fontdue::Font {
+        self.bold_fallback.get_or_init(|| GlyphAtlas::load_fallback_bold_font(size))
+    }
+}
+
 pub struct GlyphAtlas {
     font: Arc<fontdue::Font>,
-    fallback_font: Arc<fontdue::Font>,
-    bold_font: Arc<fontdue::Font>,
-    bold_fallback_font: Arc<fontdue::Font>,
+    fonts: LazyFonts,
     system_font_cache: HashMap<PathBuf, fontdue::Font>,
     char_to_font_path: HashMap<char, PathBuf>,
     size: f32,
@@ -39,18 +47,24 @@ pub struct GlyphAtlas {
     cell_width: f32,
     cell_height: f32,
     ascent: f32,
+    /// How the OS is asked for fallback font files. Swapped in tests.
+    font_candidates: FontCandidates,
 }
 
 impl GlyphAtlas {
     pub fn new(size: f32, font_path: Option<&str>) -> Self {
-        let font = Arc::new(Self::load_font(size, font_path));
-        let fallback_font = Arc::new(Self::load_fallback_font(size));
-        let bold_font = Arc::new(Self::load_builtin_bold_font(size));
-        let bold_fallback_font = Arc::new(Self::load_fallback_bold_font(size));
-        Self::with_shared_fonts(size, font, fallback_font, bold_font, bold_fallback_font)
+        Self::with_candidates(size, font_path, platform_font::candidates)
     }
 
-    pub fn with_shared_fonts(size: f32, font: Arc<fontdue::Font>, fallback_font: Arc<fontdue::Font>, bold_font: Arc<fontdue::Font>, bold_fallback_font: Arc<fontdue::Font>) -> Self {
+    /// Same as `new`, with the OS font lookup supplied by the caller.
+    pub fn with_candidates(size: f32, font_path: Option<&str>, font_candidates: FontCandidates) -> Self {
+        let font = Arc::new(Self::load_font(size, font_path));
+        let mut atlas = Self::with_shared_fonts(size, font, LazyFonts::default());
+        atlas.font_candidates = font_candidates;
+        atlas
+    }
+
+    pub fn with_shared_fonts(size: f32, font: Arc<fontdue::Font>, fonts: LazyFonts) -> Self {
         let metrics = font.metrics('M', size);
         let line_metrics = font.horizontal_line_metrics(size);
         let (cell_height, ascent) = match line_metrics {
@@ -60,9 +74,7 @@ impl GlyphAtlas {
 
         Self {
             font,
-            fallback_font,
-            bold_font,
-            bold_fallback_font,
+            fonts,
             system_font_cache: HashMap::new(),
             char_to_font_path: HashMap::new(),
             size,
@@ -71,6 +83,7 @@ impl GlyphAtlas {
             cell_width: metrics.advance_width.ceil(),
             cell_height: cell_height.ceil(),
             ascent,
+            font_candidates: platform_font::candidates,
         }
     }
 
@@ -162,6 +175,18 @@ impl GlyphAtlas {
         self.cell_width = metrics.advance_width.ceil();
     }
 
+    fn fallback_font(&self) -> &fontdue::Font {
+        self.fonts.fallback(self.size)
+    }
+
+    fn bold_font(&self) -> &fontdue::Font {
+        self.fonts.bold(self.size)
+    }
+
+    fn bold_fallback_font(&self) -> &fontdue::Font {
+        self.fonts.bold_fallback(self.size)
+    }
+
     pub fn cell_size(&self) -> (f32, f32) {
         (self.cell_width, self.cell_height)
     }
@@ -170,108 +195,69 @@ impl GlyphAtlas {
         self.ascent
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn find_system_font(&mut self, _c: char) -> bool {
-        false
-    }
-
-    #[cfg(target_os = "macos")]
+    /// Locate a system font that covers `c` and cache it so `get_or_insert`
+    /// can rasterize the glyph. The OS only supplies candidate paths; coverage
+    /// is verified here because a candidate may not actually contain `c`
+    /// (fontconfig always answers, and color-emoji fonts fontdue cannot
+    /// outline are rejected at load).
     fn find_system_font(&mut self, c: char) -> bool {
         if self.char_to_font_path.contains_key(&c) {
             return true;
         }
 
-        // Check if any already-cached font has this glyph
+        // An already-loaded font may cover it, which saves asking the OS.
         for (path, font) in &self.system_font_cache {
             if font.lookup_glyph_index(c) != 0 {
-                self.char_to_font_path.insert(c, path.clone());
-                if let Ok(mut guard) = GLYPH_LOG.lock() {
-                    if let Some(f) = guard.as_mut() {
-                        let _ = writeln!(f, "[font-cache] hit '{}' (U+{:04X}) in {:?}", c, c as u32, path);
-                    }
-                }
+                let path = path.clone();
+                self.char_to_font_path.insert(c, path);
                 return true;
             }
         }
 
-        let base = ct_font::new_from_name("Helvetica", self.size as f64)
-            .expect("failed to create CT font");
-        let langs: CFArray<CFString> = CFArray::from_CFTypes(&[]);
-        let cascade = ct_font::cascade_list_for_languages(&base, &langs);
-
-        let mut utf16_buf = [0u16; 2];
-        let utf16 = c.encode_utf16(&mut utf16_buf);
-        let mut glyph_buf = [0u16; 2];
-
-        for i in 0..cascade.len() {
-            let descriptor = cascade.get(i).unwrap();
-            let candidate = ct_font::new_from_descriptor(&descriptor, self.size as f64);
-
-            let found = unsafe {
-                extern "C" {
-                    fn CTFontGetGlyphsForCharacters(
-                        font: CTFontRef,
-                        characters: *const u16,
-                        glyphs: *mut u16,
-                        count: isize,
-                    ) -> bool;
-                }
-                CTFontGetGlyphsForCharacters(
-                    candidate.as_concrete_TypeRef(),
-                    utf16.as_ptr(),
-                    glyph_buf.as_mut_ptr(),
-                    utf16.len() as isize,
-                )
-            };
-
-            if found && glyph_buf[0] != 0 {
-                if let Some(url) = candidate.url() {
-                    if let Some(path) = url.to_path() {
-                        let path_buf = path.to_path_buf();
-                        // Reuse already-loaded font for this path
-                        if let Some(font) = self.system_font_cache.get(&path_buf) {
-                            if font.lookup_glyph_index(c) != 0 {
-                                self.char_to_font_path.insert(c, path_buf);
-                                return true;
-                            }
-                            continue;
-                        }
-                        let read_start = std::time::Instant::now();
-                        if let Ok(data) = std::fs::read(&path) {
-                            let settings = fontdue::FontSettings {
-                                scale: self.size,
-                                ..Default::default()
-                            };
-                            if let Ok(font) = fontdue::Font::from_bytes(data, settings) {
-                                let has_glyph = font.lookup_glyph_index(c) != 0;
-                                if has_glyph {
-                                    self.char_to_font_path.insert(c, path_buf.clone());
-                                }
-                                // Cache font regardless of whether it has this glyph,
-                                // to avoid re-reading the same font file from disk.
-                                if let Ok(mut guard) = GLYPH_LOG.lock() {
-                                    if let Some(f) = guard.as_mut() {
-                                        let _ = writeln!(f, "[font-disk] read+parse {:?} for '{}' (U+{:04X}) glyph={} {:.1}ms",
-                                            path_buf, c, c as u32, has_glyph, read_start.elapsed().as_secs_f64() * 1000.0);
-                                    }
-                                }
-                                self.system_font_cache.insert(path_buf, font);
-                                if has_glyph {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
+        for path in (self.font_candidates)(c, self.size) {
+            if !self.system_font_cache.contains_key(&path) {
+                let Ok(data) = std::fs::read(&path) else {
+                    continue;
+                };
+                let settings = fontdue::FontSettings {
+                    scale: self.size,
+                    ..Default::default()
+                };
+                let Ok(font) = fontdue::Font::from_bytes(data, settings) else {
+                    continue;
+                };
+                // Cache regardless of coverage, to avoid re-reading the file.
+                self.system_font_cache.insert(path.clone(), font);
+            }
+            if self.system_font_cache[&path].lookup_glyph_index(c) != 0 {
+                self.char_to_font_path.insert(c, path);
+                return true;
             }
         }
         false
     }
 
+
+    /// fontdue는 힌팅/스템 다크닝이 없어 안티앨리어싱 획이 얇고 흐리게(뿌옇게) 보인다.
+    /// 커버리지에 감마(<1.0) 곡선을 적용해 부분 커버리지 픽셀을 진하게 만들어,
+    /// FreeType 렌더링에 가깝게 획을 또렷하게 보정한다. 0/255 끝값은 그대로 둔다.
+    fn darken_coverage(a: u8) -> u8 {
+        const STEM_GAMMA: f32 = 0.72;
+        if a == 0 || a == 255 {
+            return a;
+        }
+        let x = a as f32 / 255.0;
+        (x.powf(STEM_GAMMA) * 255.0).round() as u8
+    }
+
+    fn darkened(bitmap: Vec<u8>) -> Vec<u8> {
+        bitmap.into_iter().map(Self::darken_coverage).collect()
+    }
+
     pub fn get_or_insert(&mut self, c: char) -> &RasterizedGlyph {
         if !self.cache.contains_key(&c) {
             // find_system_font borrows &mut self, so call it before taking &self refs
-            let system_font_path = if self.font.lookup_glyph_index(c) != 0 || self.fallback_font.lookup_glyph_index(c) != 0 {
+            let system_font_path = if self.font.lookup_glyph_index(c) != 0 || self.fallback_font().lookup_glyph_index(c) != 0 {
                 None
             } else if self.find_system_font(c) {
                 Some(self.char_to_font_path.get(&c).unwrap().clone())
@@ -281,8 +267,8 @@ impl GlyphAtlas {
 
             let font: &fontdue::Font = if self.font.lookup_glyph_index(c) != 0 {
                 &self.font
-            } else if self.fallback_font.lookup_glyph_index(c) != 0 {
-                &self.fallback_font
+            } else if self.fallback_font().lookup_glyph_index(c) != 0 {
+                self.fallback_font()
             } else if let Some(ref path) = system_font_path {
                 self.system_font_cache.get(path).unwrap()
             } else {
@@ -290,6 +276,7 @@ impl GlyphAtlas {
             };
 
             let (metrics, bitmap) = font.rasterize(c, self.size);
+            let bitmap = Self::darkened(bitmap);
             self.cache.insert(c, RasterizedGlyph {
                 width: metrics.width as u32,
                 height: metrics.height as u32,
@@ -303,20 +290,21 @@ impl GlyphAtlas {
 
     pub fn get_or_insert_bold(&mut self, c: char) -> &RasterizedGlyph {
         if !self.bold_cache.contains_key(&c) {
-            let font: &fontdue::Font = if self.bold_font.lookup_glyph_index(c) != 0 {
-                &self.bold_font
-            } else if self.bold_fallback_font.lookup_glyph_index(c) != 0 {
-                &self.bold_fallback_font
+            let font: &fontdue::Font = if self.bold_font().lookup_glyph_index(c) != 0 {
+                self.bold_font()
+            } else if self.bold_fallback_font().lookup_glyph_index(c) != 0 {
+                self.bold_fallback_font()
             } else if self.font.lookup_glyph_index(c) != 0 {
                 // Fallback to normal font if no bold variant has this glyph
                 &self.font
-            } else if self.fallback_font.lookup_glyph_index(c) != 0 {
-                &self.fallback_font
+            } else if self.fallback_font().lookup_glyph_index(c) != 0 {
+                self.fallback_font()
             } else {
                 &self.font
             };
 
             let (metrics, bitmap) = font.rasterize(c, self.size);
+            let bitmap = Self::darkened(bitmap);
             self.bold_cache.insert(c, RasterizedGlyph {
                 width: metrics.width as u32,
                 height: metrics.height as u32,
@@ -332,6 +320,49 @@ impl GlyphAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_font_loads_only_when_a_glyph_needs_it() {
+        let mut atlas = GlyphAtlas::new(16.0, None);
+
+        atlas.get_or_insert('a');
+
+        assert!(atlas.fonts.fallback.get().is_none(), "라틴 글자에 한글 폰트는 필요 없다");
+
+        atlas.get_or_insert('한');
+
+        assert!(atlas.fonts.fallback.get().is_some());
+    }
+
+    #[test]
+    fn bold_fonts_load_only_when_bold_is_drawn() {
+        let mut atlas = GlyphAtlas::new(16.0, None);
+
+        atlas.get_or_insert('a');
+
+        assert!(atlas.fonts.bold.get().is_none());
+
+        atlas.get_or_insert_bold('a');
+
+        assert!(atlas.fonts.bold.get().is_some());
+        assert!(atlas.fonts.bold_fallback.get().is_none(), "라틴 볼드에 한글 볼드는 필요 없다");
+
+        atlas.get_or_insert_bold('한');
+
+        assert!(atlas.fonts.bold_fallback.get().is_some());
+    }
+
+    #[test]
+    fn atlases_sharing_lazy_fonts_load_them_once() {
+        let fonts = LazyFonts::default();
+        let font = Arc::new(GlyphAtlas::load_builtin_font(16.0));
+        let mut atlas = GlyphAtlas::with_shared_fonts(16.0, font.clone(), fonts.clone());
+        let tab_atlas = GlyphAtlas::with_shared_fonts(12.8, font, fonts);
+
+        atlas.get_or_insert('한');
+
+        assert!(tab_atlas.fonts.fallback.get().is_some(), "한 아틀라스가 로드하면 다른 아틀라스도 그것을 쓴다");
+    }
 
     #[test]
     fn bold_glyph_differs_from_normal() {
@@ -358,6 +389,41 @@ mod tests {
     }
 
     #[test]
+    fn darken_coverage_preserves_endpoints_and_thickens_midtones() {
+        assert_eq!(GlyphAtlas::darken_coverage(0), 0, "완전 투명은 유지");
+        assert_eq!(GlyphAtlas::darken_coverage(255), 255, "완전 불투명은 유지");
+        assert!(
+            GlyphAtlas::darken_coverage(128) > 128,
+            "중간 커버리지는 진해져야 함"
+        );
+
+        // 단조 증가 확인
+        let mut prev = 0;
+        for a in 0..=255u8 {
+            let v = GlyphAtlas::darken_coverage(a);
+            assert!(v >= prev, "커버리지 보정은 단조 증가여야 함: a={a}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn get_or_insert_darkens_glyph_coverage() {
+        let size = 32.0;
+        let raw = GlyphAtlas::load_builtin_font(size);
+        let (_, raw_bitmap) = raw.rasterize('A', size);
+        let raw_sum: u64 = raw_bitmap.iter().map(|&b| b as u64).sum();
+
+        let mut atlas = GlyphAtlas::new(size, None);
+        let g = atlas.get_or_insert('A');
+        let darkened_sum: u64 = g.bitmap.iter().map(|&b| b as u64).sum();
+
+        assert!(
+            darkened_sum > raw_sum,
+            "스템 다크닝 적용 후 총 커버리지가 커야 함: {darkened_sum} > {raw_sum}"
+        );
+    }
+
+    #[test]
     fn get_or_insert_bold_returns_different_glyph() {
         let size = 16.0;
         let mut atlas = GlyphAtlas::new(size, None);
@@ -370,4 +436,57 @@ mod tests {
 
         assert_ne!(normal_bitmap, bold_bitmap, "Bold cached glyph should differ from normal");
     }
+
+    // System font lookup used to have one implementation per OS, so neither
+    // could be tested off its own platform. The OS now only supplies candidate
+    // paths; these cover the caching and coverage logic on any machine.
+
+    const HANGUL_FONT: &str = "fonts/D2Coding.ttc";
+    const LATIN_ONLY_FONT: &str = "fonts/FiraCodeNerdFontMono-Retina.ttf";
+
+    fn atlas_with(candidates: FontCandidates) -> GlyphAtlas {
+        GlyphAtlas::with_candidates(16.0, None, candidates)
+    }
+
+    #[test]
+    fn find_system_font_fails_when_the_os_offers_nothing() {
+        let mut atlas = atlas_with(|_, _| Vec::new());
+        assert!(!atlas.find_system_font('가'));
+    }
+
+    #[test]
+    fn find_system_font_accepts_a_candidate_covering_the_char() {
+        let mut atlas = atlas_with(|_, _| vec![PathBuf::from(HANGUL_FONT)]);
+        assert!(atlas.find_system_font('가'));
+        assert_eq!(atlas.char_to_font_path.get(&'가'), Some(&PathBuf::from(HANGUL_FONT)));
+    }
+
+    #[test]
+    fn find_system_font_skips_a_candidate_missing_the_glyph() {
+        let mut atlas = atlas_with(|_, _| {
+            vec![PathBuf::from(LATIN_ONLY_FONT), PathBuf::from(HANGUL_FONT)]
+        });
+        assert!(atlas.find_system_font('가'));
+        assert_eq!(atlas.char_to_font_path.get(&'가'), Some(&PathBuf::from(HANGUL_FONT)));
+    }
+
+    #[test]
+    fn find_system_font_ignores_a_candidate_that_cannot_be_read() {
+        let mut atlas = atlas_with(|_, _| vec![PathBuf::from("/nonexistent/font.ttf")]);
+        assert!(!atlas.find_system_font('가'));
+    }
+
+    #[test]
+    fn find_system_font_reuses_an_already_loaded_font() {
+        let mut atlas = atlas_with(|_, _| vec![PathBuf::from(HANGUL_FONT)]);
+        assert!(atlas.find_system_font('가'));
+
+        // The OS is not consulted again: this would panic if it were.
+        atlas.font_candidates = |_, _| panic!("should not ask the OS again");
+        assert!(atlas.find_system_font('힣'));
+    }
 }
+
+
+
+

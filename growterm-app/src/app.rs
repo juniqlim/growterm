@@ -4,6 +4,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use growterm_gpu_draw::GpuDrawer;
+use crate::lock::LockRecover;
 use crate::platform::{AppEvent, MacWindow, Modifiers};
 
 use crate::config::CopyModeAction;
@@ -81,7 +82,7 @@ fn apply_scrollbar_drag(tabs: &TabManager, y: f64, screen_h: f32, tab_bar_offset
     let content_h = screen_h - tab_bar_offset;
     let ratio = ((y as f32) - tab_bar_offset).clamp(0.0, content_h) / content_h;
     if let Some(tab) = tabs.active_tab() {
-        let mut state = tab.terminal.lock().unwrap();
+        let mut state = tab.terminal.lock_recover();
         let scrollback_len = state.grid.scrollback_len();
         let rows = state.grid.cells().len();
         let total = scrollback_len + rows;
@@ -91,10 +92,26 @@ fn apply_scrollbar_drag(tabs: &TabManager, y: f64, screen_h: f32, tab_bar_offset
     }
 }
 
+/// The title bar just appeared or vanished, so the rows that fit changed.
+/// Without this the grid keeps its old row count and its last row is drawn
+/// off the bottom edge — you type and nothing shows up.
+fn refit_tabs_to_bars(
+    tabs: &mut TabManager,
+    window: &MacWindow,
+    drawer: &GpuDrawer,
+    title_bar_height: f32,
+) {
+    let (cw, ch) = drawer.cell_size();
+    let (w, h) = window.inner_size();
+    let cols = (w as f32 / cw).floor().max(1.0) as u16;
+    let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
+    resize_all_tabs(tabs, cols, rows);
+}
+
 /// Resize all tabs to the given grid dimensions.
 fn resize_all_tabs(tabs: &mut TabManager, cols: u16, rows: u16) {
     for tab in tabs.tabs_mut() {
-        let mut state = tab.terminal.lock().unwrap();
+        let mut state = tab.terminal.lock_recover();
         state.grid.resize(cols, rows);
         drop(state);
         let _ = tab.pty_writer.resize(rows, cols);
@@ -143,7 +160,7 @@ fn exit_copy_mode(copy_mode: &mut CopyMode, sel: &mut Selection, window: &MacWin
     copy_mode.exit(sel);
     window.set_copy_mode(false);
     if let Some(tab) = tabs.active_tab() {
-        let mut state = tab.terminal.lock().unwrap();
+        let mut state = tab.terminal.lock_recover();
         state.grid.set_scroll_offset(0);
     }
 }
@@ -183,7 +200,7 @@ fn should_handle_copy_mode_action_for_event(
 
 fn enter_copy_mode(copy_mode: &mut CopyMode, sel: &mut Selection, window: &MacWindow, tabs: &TabManager) {
     if let Some(tab) = tabs.active_tab() {
-        let state = tab.terminal.lock().unwrap();
+        let state = tab.terminal.lock_recover();
         let sb_len = state.grid.scrollback_len() as u32;
         let (cursor_row, _cursor_col) = state.grid.cursor_pos();
         let abs_cursor_row = sb_len + cursor_row as u32;
@@ -198,7 +215,7 @@ fn enter_copy_mode(copy_mode: &mut CopyMode, sel: &mut Selection, window: &MacWi
 /// Convert screen row to absolute row (including scrollback).
 fn screen_to_abs_row(tabs: &TabManager, screen_row: u16) -> u32 {
     if let Some(tab) = tabs.active_tab() {
-        let state = tab.terminal.lock().unwrap();
+        let state = tab.terminal.lock_recover();
         let base = state.grid.scrollback_len().saturating_sub(state.grid.scroll_offset());
         screen_row as u32 + base as u32
     } else {
@@ -344,7 +361,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
     let mut copy_mode = CopyMode::new();
     let mut copy_mode_action_map = config.copy_mode_keys.build_action_map();
     let mut search_mode = SearchMode::new();
-    let mut pomodoro = Pomodoro::new(config.pomodoro_work_minutes * 60, config.pomodoro_break_minutes * 60);
+    let mut pomodoro = Pomodoro::new(config.pomodoro_work_seconds, config.pomodoro_break_seconds);
     if config.pomodoro {
         pomodoro.toggle();
         window.set_pomodoro_checked(true);
@@ -356,6 +373,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
     let mut transparent_tab_bar = config.transparent_tab_bar;
     let mut header_opacity = config.header_opacity;
     window.set_transparent_tab_bar_checked(transparent_tab_bar);
+    window.watch_config(crate::config::config_path(), crate::config::pomodoro_reset_path());
     window.set_transparent_mode(transparent_tab_bar);
     let title_bar_height = if transparent_tab_bar {
         window.title_bar_height() as f32
@@ -377,8 +395,20 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
     let mut last_title: Option<String> = None;
     let mut last_ime_cursor_rect: Option<(f32, f32, f32, f32)> = None;
 
+    let mut window_focused = true;
+    macro_rules! tint_now {
+        () => {
+            if window_focused {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                let [r, g, b] = config.unfocused_tint_rgb();
+                [r, g, b, config.unfocused_tint]
+            }
+        };
+    }
     macro_rules! do_render {
         () => {{
+            window.set_has_selection(!sel.is_empty());
             let search_hl = search_mode.highlight_ranges();
             let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
             let search_bar_info = if search_mode.active {
@@ -386,11 +416,12 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
             } else {
                 None
             };
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), scrollbar_dragging || scrollbar_visible_until.map_or(false, |t| t > Instant::now()), copy_flash, tab_dragging, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info) {
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), scrollbar_dragging || scrollbar_visible_until.map_or(false, |t| t > Instant::now()), copy_flash, tab_dragging, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
         (scrollbar: true) => {{
+            window.set_has_selection(!sel.is_empty());
             let search_hl = search_mode.highlight_ranges();
             let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
             let search_bar_info = if search_mode.active {
@@ -398,7 +429,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
             } else {
                 None
             };
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), true, copy_flash, tab_dragging, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info) {
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), true, copy_flash, tab_dragging, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
@@ -431,7 +462,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
             }
         }
         let has_scrollback = tabs.active_tab()
-            .map(|t| t.terminal.lock().unwrap().grid.scrollback_len() > 0)
+            .map(|t| t.terminal.lock_recover().grid.scrollback_len() > 0)
             .unwrap_or(false);
         match event {
             AppEvent::TextCommit(text) => {
@@ -444,7 +475,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         }
                     }
                     if let Some(tab) = tabs.active_tab() {
-                        let state = tab.terminal.lock().unwrap();
+                        let state = tab.terminal.lock_recover();
                         search_mode.search(&state.grid);
                     }
                     do_render!();
@@ -478,7 +509,9 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
             } => {
                 use crate::platform::key_convert::keycode as kc;
 
-                if modifiers.contains(Modifiers::SUPER) {
+                if modifiers.contains(Modifiers::SUPER)
+                    && event_type != growterm_types::KeyEventType::Release
+                {
                     // Cmd+N: new window (same process, in-app multi-window)
                     // Cmd+Shift+N: 활성 탭을 새 창으로 분리(tear-off). 4단계에서
                     // 드래그-아웃으로도 트리거되며, 이 단축키는 detach 단축키로 유지된다.
@@ -509,12 +542,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         let (cols, _rows) = zoom::calc_grid_size(w, h, cw, ch);
                         let had_no_tab_bar = !tabs.show_tab_bar();
                         // After adding a tab, tab bar will show — compute rows with tab bar
-                        let next_title_bar_height = if transparent_tab_bar {
-                            title_bar_height
-                        } else {
-                            0.0
-                        };
-                        let term_rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), next_title_bar_height);
+                        let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), title_bar_height);
                         let active_cwd = tabs
                             .active_tab()
                             .and_then(|t| t.pty_writer.child_pid())
@@ -533,7 +561,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                                 // Tab bar just appeared — shrink existing tabs by 1 row
                                 if had_no_tab_bar && tabs.show_tab_bar() {
                                     for t in tabs.tabs_mut() {
-                                        let mut st = t.terminal.lock().unwrap();
+                                        let mut st = t.terminal.lock_recover();
                                         st.grid.resize(cols, term_rows);
                                         drop(st);
                                         let _ = t.pty_writer.resize(term_rows, cols);
@@ -562,7 +590,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                             let cols = (w as f32 / cw).floor().max(1.0) as u16;
                             let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
                             if let Some(t) = tabs.active_tab_mut() {
-                                let mut st = t.terminal.lock().unwrap();
+                                let mut st = t.terminal.lock_recover();
                                 st.grid.resize(cols, rows);
                                 drop(st);
                                 let _ = t.pty_writer.resize(rows, cols);
@@ -617,7 +645,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     // Cmd+PageUp/Down: scroll one page
                     if keycode == kc::PAGE_UP || keycode == kc::PAGE_DOWN {
                         if let Some(tab) = tabs.active_tab() {
-                            let mut state = tab.terminal.lock().unwrap();
+                            let mut state = tab.terminal.lock_recover();
                             let row_count = state.grid.cells().len();
                             if keycode == kc::PAGE_UP {
                                 state.grid.scroll_up_view(row_count);
@@ -633,7 +661,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     // Cmd+Home: scroll to top, Cmd+End: scroll to bottom
                     if keycode == kc::HOME || keycode == kc::END {
                         if let Some(tab) = tabs.active_tab() {
-                            let mut state = tab.terminal.lock().unwrap();
+                            let mut state = tab.terminal.lock_recover();
                             if keycode == kc::HOME {
                                 let max = state.grid.scrollback_len();
                                 state.grid.scroll_up_view(max);
@@ -649,7 +677,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     // Cmd+A: copy input line to clipboard
                     if keycode == kc::ANSI_A {
                         if let Some(tab) = tabs.active_tab() {
-                            let state = tab.terminal.lock().unwrap();
+                            let state = tab.terminal.lock_recover();
                             let (text, flash_start, flash_end) =
                                 selection::input_line_text(&state.grid);
                             drop(state);
@@ -670,7 +698,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         if copy_mode.active {
                             exit_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
                         } else if let Some(tab) = tabs.active_tab() {
-                            let state = tab.terminal.lock().unwrap();
+                            let state = tab.terminal.lock_recover();
                             let sb_len = state.grid.scrollback_len() as u32;
                             let (cursor_row, _cursor_col) = state.grid.cursor_pos();
                             let abs_cursor_row = sb_len + cursor_row as u32;
@@ -688,7 +716,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     if keycode == kc::ANSI_C {
                         if !sel.is_empty() {
                             if let Some(tab) = tabs.active_tab() {
-                                let state = tab.terminal.lock().unwrap();
+                                let state = tab.terminal.lock_recover();
                                 let text = selection::extract_text_absolute(&state.grid, &sel);
                                 drop(state);
                                 copy_to_clipboard(&text);
@@ -743,6 +771,9 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         let cols = (w as f32 / cw).floor().max(1.0) as u16;
                         let term_rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
                         resize_all_tabs(&mut tabs, cols, term_rows);
+                        // Persist the new size so the next launch keeps it
+                        config.font_size = font_size;
+                        config.save();
                         do_render!();
                         continue;
                     }
@@ -764,7 +795,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                             // 현재 매치로 스크롤
                             if let Some(m) = search_mode.current_match() {
                                 if let Some(tab) = tabs.active_tab() {
-                                    let mut state = tab.terminal.lock().unwrap();
+                                    let mut state = tab.terminal.lock_recover();
                                     let sb_len = state.grid.scrollback_len();
                                     let visible_rows = state.grid.cells().len();
                                     let offset = state.grid.scroll_offset();
@@ -783,7 +814,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         kc::DELETE => {
                             search_mode.pop_char();
                             if let Some(tab) = tabs.active_tab() {
-                                let state = tab.terminal.lock().unwrap();
+                                let state = tab.terminal.lock_recover();
                                 search_mode.search(&state.grid);
                             }
                         }
@@ -796,7 +827,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                                     }
                                 }
                                 if let Some(tab) = tabs.active_tab() {
-                                    let state = tab.terminal.lock().unwrap();
+                                    let state = tab.terminal.lock_recover();
                                     search_mode.search(&state.grid);
                                 }
                             }
@@ -817,11 +848,11 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 // 복사모드: PTY 전송 건너뛰고 raw keycode로 처리
                 if copy_mode.active {
                     let cols = tabs.active_tab().map_or(80u16, |t| {
-                        let state = t.terminal.lock().unwrap();
+                        let state = t.terminal.lock_recover();
                         state.grid.cells().first().map_or(80, |r| r.len()) as u16
                     });
                     let max_row = tabs.active_tab().map_or(0u32, |t| {
-                        let state = t.terminal.lock().unwrap();
+                        let state = t.terminal.lock_recover();
                         let sb_len = state.grid.scrollback_len() as u32;
                         let screen_rows = state.grid.cells().len() as u32;
                         sb_len + screen_rows - 1
@@ -854,7 +885,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                                 // y: 선택 텍스트 클립보드에 복사 후 모드 종료
                                 if !sel.is_empty() {
                                     if let Some(tab) = tabs.active_tab() {
-                                        let state = tab.terminal.lock().unwrap();
+                                        let state = tab.terminal.lock_recover();
                                         let text = selection::extract_text_absolute(&state.grid, &sel);
                                         drop(state);
                                         copy_to_clipboard(&text);
@@ -864,7 +895,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                             }
                             CopyModeAction::OpenUrl => {
                                 if let Some(tab) = tabs.active_tab() {
-                                    let state = tab.terminal.lock().unwrap();
+                                    let state = tab.terminal.lock_recover();
                                     let min_row = sel.start.0.min(sel.end.0);
                                     let max_row = sel.start.0.max(sel.end.0);
                                     let mut urls = Vec::new();
@@ -874,9 +905,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                                     }
                                     drop(state);
                                     for u in &urls {
-                                        let _ = std::process::Command::new("open")
-                                            .arg(u)
-                                            .spawn();
+                                        open_url(u);
                                     }
                                 }
                             }
@@ -890,7 +919,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     // 커서 행이 화면에 보이도록 스크롤 조정 (복사모드 활성 중에만)
                     if copy_mode.active {
                     if let Some(tab) = tabs.active_tab() {
-                        let mut state = tab.terminal.lock().unwrap();
+                        let mut state = tab.terminal.lock_recover();
                         let sb_len = state.grid.scrollback_len();
                         let visible_rows = state.grid.cells().len();
                         let offset = state.grid.scroll_offset();
@@ -974,7 +1003,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 let screen_h = window.inner_size().1 as f32;
                 if (x as f32) >= screen_w - SCROLLBAR_HIT_WIDTH {
                     let has_scrollback_content = tabs.active_tab().map_or(false, |tab| {
-                        tab.terminal.lock().unwrap().grid.scrollback_len() > 0
+                        tab.terminal.lock_recover().grid.scrollback_len() > 0
                     });
                     if has_scrollback_content {
                         scrollbar_dragging = true;
@@ -993,12 +1022,10 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 // Cmd+Click: open URL under cursor
                 if modifiers.contains(Modifiers::SUPER) {
                     if let Some(tab) = tabs.active_tab() {
-                        let state = tab.terminal.lock().unwrap();
+                        let state = tab.terminal.lock_recover();
                         if let Some(found_url) = selection::find_url_at_logical(&state.grid, abs_row, col as usize) {
                             drop(state);
-                            let _ = std::process::Command::new("open")
-                                .arg(found_url)
-                                .spawn();
+                            open_url(&found_url);
                         } else {
                             drop(state);
                         }
@@ -1123,7 +1150,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     );
                     if let Some(tab) = tabs.active_tab() {
                         let abs_row = screen_to_abs_row(&tabs, screen_row);
-                        let state = tab.terminal.lock().unwrap();
+                        let state = tab.terminal.lock_recover();
                         let ranges = selection::find_url_hover_ranges(&state.grid, abs_row, col as usize);
                         drop(state);
                         ranges
@@ -1170,7 +1197,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 if lines != 0 {
                     scroll_accum -= lines as f64 * line_height;
                     if let Some(tab) = tabs.active_tab() {
-                        let mut state = tab.terminal.lock().unwrap();
+                        let mut state = tab.terminal.lock_recover();
                         if lines > 0 {
                             state.grid.scroll_up_view(lines as usize);
                         } else {
@@ -1225,7 +1252,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 }
                 // Feed PTY output timestamp to each tab's response timer
                 for tab in tabs.tabs_mut() {
-                    let ts = tab.last_pty_output_at.lock().unwrap().take();
+                    let ts = tab.last_pty_output_at.lock_recover().take();
                     if let Some(ts) = ts {
                         tab.response_timer.on_pty_output(ts);
                     }
@@ -1249,7 +1276,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 }
                 let (cw, ch) = drawer.cell_size();
                 let next_ime_cursor_rect = tabs.active_tab().and_then(|tab| {
-                    let state = tab.terminal.lock().unwrap();
+                    let state = tab.terminal.lock_recover();
                     let scrolled = state.grid.scroll_offset() > 0;
                     let cursor = if scrolled || !state.grid.cursor_visible() {
                         None
@@ -1285,7 +1312,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                             continue;
                         }
                         if let Some(tab) = tabs.active_tab_mut() {
-                            let state = tab.terminal.lock().unwrap();
+                            let state = tab.terminal.lock_recover();
                             let has_content =
                                 state
                                     .grid
@@ -1374,6 +1401,14 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     window.set_title(&title);
                 }
             }
+            AppEvent::ResetPomodoro => {
+                pomodoro.reset(&tab_scrollback_lens(&tabs));
+                if let Some(title) =
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                {
+                    window.set_title(&title);
+                }
+            }
             AppEvent::ToggleResponseTimer => {
                 response_timer_enabled = !response_timer_enabled;
                 for tab in tabs.tabs_mut() {
@@ -1394,6 +1429,11 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 pomodoro.set_coaching(coaching_enabled);
                 config.save();
                 window.set_coaching_checked(coaching_enabled);
+                if let Some(title) =
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                {
+                    window.set_title(&title);
+                }
             }
             AppEvent::ToggleTransparentTabBar => {
                 transparent_tab_bar = !transparent_tab_bar;
@@ -1406,6 +1446,11 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 } else {
                     0.0
                 };
+                refit_tabs_to_bars(&mut tabs, &window, &drawer, title_bar_height);
+            }
+            AppEvent::FocusChanged(focused) => {
+                window_focused = focused;
+                do_render!();
             }
             AppEvent::ReloadConfig => {
                 let new_config = crate::config::Config::load();
@@ -1421,13 +1466,13 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     resize_all_tabs(&mut tabs, cols, term_rows);
                 }
                 // Apply pomodoro time changes
-                if new_config.pomodoro_work_minutes != config.pomodoro_work_minutes
-                    || new_config.pomodoro_break_minutes != config.pomodoro_break_minutes
+                if new_config.pomodoro_work_seconds != config.pomodoro_work_seconds
+                    || new_config.pomodoro_break_seconds != config.pomodoro_break_seconds
                 {
                     let was_enabled = pomodoro.is_enabled();
                     pomodoro = Pomodoro::new(
-                        new_config.pomodoro_work_minutes * 60,
-                        new_config.pomodoro_break_minutes * 60,
+                        new_config.pomodoro_work_seconds,
+                        new_config.pomodoro_break_seconds,
                     );
                     if was_enabled {
                         pomodoro.toggle();
@@ -1460,6 +1505,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                     } else {
                         0.0
                     };
+                    refit_tabs_to_bars(&mut tabs, &window, &drawer, title_bar_height);
                 }
                 header_opacity = new_config.header_opacity;
                 copy_mode_action_map = new_config.copy_mode_keys.build_action_map();
@@ -1477,6 +1523,25 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
 }
 
 
+/// Hand a URL to the desktop's handler. The command differs per platform,
+/// so the platform layer names it.
+fn open_url(url: &str) {
+    if let Ok(child) = std::process::Command::new(crate::platform::URL_OPENER)
+        .arg(url)
+        .spawn()
+    {
+        reap_in_background(child);
+    }
+}
+
+/// Wait on a child we otherwise ignore. Without this it lingers as a zombie
+/// for as long as the window that spawned it stays open.
+fn reap_in_background(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 /// 별도 프로세스로 새 인스턴스를 띄운다. 같은-프로세스 멀티창 도입 후 미사용이나,
 /// 완전 격리된 인스턴스가 필요할 때를 위해 보존한다.
 #[allow(dead_code)]
@@ -1488,12 +1553,17 @@ fn spawn_new_window() {
     if let Some(idx) = exe_str.find(".app/") {
         // Inside .app bundle — use `open -n` to launch a new instance
         let app_path = &exe_str[..idx + 4]; // include ".app"
-        let _ = std::process::Command::new("open")
+        if let Ok(child) = std::process::Command::new("open")
             .args(["-n", app_path])
-            .spawn();
+            .spawn()
+        {
+            reap_in_background(child);
+        }
     } else {
         // Dev environment — run binary directly
-        let _ = std::process::Command::new(exe).spawn();
+        if let Ok(child) = std::process::Command::new(exe).spawn() {
+            reap_in_background(child);
+        }
     }
 }
 
@@ -1504,7 +1574,7 @@ fn tab_scrollback_lens(tabs: &TabManager) -> Vec<(u64, usize)> {
     tabs.tabs()
         .iter()
         .map(|tab| {
-            let state = tab.terminal.lock().unwrap();
+            let state = tab.terminal.lock_recover();
             let (cursor_row, _) = state.grid.cursor_pos();
             let abs = state.grid.scrollback_len() + cursor_row as usize + 1;
             (tab.id, abs)
@@ -1540,7 +1610,7 @@ fn extract_pomodoro_tab_text(tabs: &TabManager, pomodoro: &Pomodoro) -> String {
             Some(&v) => v,
             None => continue,
         };
-        let state = tab.terminal.lock().unwrap();
+        let state = tab.terminal.lock_recover();
         let text = extract_grid_text(&state.grid, start_abs);
         if text.trim().is_empty() {
             continue;
@@ -1612,13 +1682,13 @@ fn shell_escape(path: &str) -> String {
 }
 
 /// Returns true if the glyph budget was exceeded and another redraw is needed.
-fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, copy_flash: Option<(u16, u16, Instant)>, tab_dragging: Option<usize>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>) -> bool {
+fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, copy_flash: Option<(u16, u16, Instant)>, tab_dragging: Option<usize>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
     let tab = match tabs.active_tab() {
         Some(t) => t,
         None => return false,
     };
 
-    let state = tab.terminal.lock().unwrap();
+    let state = tab.terminal.lock_recover();
     let scrolled = state.grid.scroll_offset() > 0;
     let cursor_pos = state.grid.cursor_pos();
     let cursor = if scrolled || !state.grid.cursor_visible() {
@@ -1754,7 +1824,7 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
 
     let has_scrollback = scrollback_len > 0;
     let y_offset = crate::tab::content_y_offset(show_tab_bar, drawer.tab_bar_height(), title_bar_height, has_scrollback);
-    drawer.draw(&commands, scrollbar, tab_bar.as_ref(), is_break, break_text, transparent_tab_bar, y_offset, title_bar_height, header_opacity);
+    drawer.draw(&commands, scrollbar, tab_bar.as_ref(), is_break, break_text, transparent_tab_bar, y_offset, title_bar_height, header_opacity, unfocused_tint);
     false
 }
 
@@ -1762,6 +1832,24 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
 mod tests {
     use super::*;
     use growterm_types::TerminalCommand;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_spawned_child_leaves_no_zombie_behind() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+
+        reap_in_background(child);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(format!("/proc/{pid}/stat")).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child {pid} is still there — nobody waited on it");
+    }
 
     #[test]
     fn closing_last_tab_closes_only_this_window() {

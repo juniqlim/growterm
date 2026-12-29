@@ -562,6 +562,25 @@ fn erase_in_display_entire_screen() {
     }
 }
 
+/// `clear` ends with ESC[3J. Without it the screen looks empty and one scroll
+/// up brings the whole session back.
+#[test]
+fn erase_in_display_3_drops_the_scrollback() {
+    let mut grid = Grid::new(5, 2);
+    for _ in 0..6 {
+        grid.apply(&TerminalCommand::Print('x'));
+        grid.apply(&TerminalCommand::Newline);
+    }
+    assert!(grid.scrollback_len() > 0, "expected scrollback to fill");
+    grid.scroll_up_view(2);
+    assert!(grid.scroll_offset() > 0, "expected to be scrolled back");
+
+    grid.apply(&TerminalCommand::EraseInDisplay(3));
+
+    assert_eq!(grid.scrollback_len(), 0);
+    assert_eq!(grid.scroll_offset(), 0, "nothing left to look back at");
+}
+
 // === Erase preserves current background color ===
 
 #[test]
@@ -1496,4 +1515,118 @@ fn resize_in_alt_screen_does_not_corrupt_visible_cells() {
     let vis = grid.visible_cells();
     let first_row_text: String = vis[0].iter().map(|c| c.character).collect::<String>();
     assert!(!first_row_text.contains("primary"), "primary scrollback leaked into alt screen visible cells");
+}
+
+// === Resize: rows restored from scrollback must match new column width ===
+
+#[test]
+fn resize_expand_cols_widens_rows_restored_from_scrollback() {
+    let mut grid = Grid::new(5, 3);
+    // Push several rows into scrollback at the small (width 5) size
+    for i in 0..10u8 {
+        grid.apply(&TerminalCommand::Print(char::from(b'a' + i)));
+        grid.apply(&TerminalCommand::Print('\n'));
+    }
+    assert!(!grid.scrollback.is_empty(), "scrollback should be populated");
+
+    // Expand both columns and rows: rows pulled back from scrollback to the
+    // top of the screen must be widened to the new column count.
+    grid.resize(12, 6);
+
+    for (i, row) in grid.cells().iter().enumerate() {
+        assert_eq!(row.len(), 12, "visible row {} not widened to new cols", i);
+    }
+
+    // Erasing at the cursor must not panic on a short row.
+    grid.apply(&TerminalCommand::EraseInLine(2));
+}
+
+// === Resizing while the alt screen is up ===
+
+#[test]
+fn leaving_alt_screen_after_growing_matches_the_new_size() {
+    let mut grid = Grid::new(20, 5);
+    grid.apply(&TerminalCommand::EnterAltScreen);
+    grid.resize(30, 12);
+    grid.apply(&TerminalCommand::LeaveAltScreen);
+
+    assert_eq!(grid.cells().len(), 12);
+    for row in grid.cells() {
+        assert_eq!(row.len(), 30);
+    }
+}
+
+#[test]
+fn leaving_alt_screen_after_shrinking_matches_the_new_size() {
+    let mut grid = Grid::new(30, 12);
+    grid.apply(&TerminalCommand::EnterAltScreen);
+    grid.resize(20, 5);
+    grid.apply(&TerminalCommand::LeaveAltScreen);
+
+    assert_eq!(grid.cells().len(), 5);
+    for row in grid.cells() {
+        assert_eq!(row.len(), 20);
+    }
+}
+
+/// The restored cursor was saved against the old size, and erasing indexes the
+/// grid by it — out of bounds panics here took the whole app down with a
+/// poisoned mutex.
+#[test]
+fn erasing_after_growing_past_the_alt_screen_stays_in_bounds() {
+    let mut grid = Grid::new(20, 5);
+    grid.apply(&TerminalCommand::CursorPosition { row: 5, col: 20 });
+    grid.apply(&TerminalCommand::EnterAltScreen);
+    grid.resize(60, 60);
+    grid.apply(&TerminalCommand::LeaveAltScreen);
+    grid.apply(&TerminalCommand::CursorPosition { row: 60, col: 60 });
+
+    grid.apply(&TerminalCommand::EraseInDisplay(1));
+    grid.apply(&TerminalCommand::EraseInLine(1));
+    grid.apply(&TerminalCommand::EraseInDisplay(0));
+    grid.apply(&TerminalCommand::EraseInLine(0));
+}
+
+#[test]
+fn erasing_after_shrinking_past_the_alt_screen_stays_in_bounds() {
+    let mut grid = Grid::new(60, 60);
+    grid.apply(&TerminalCommand::CursorPosition { row: 60, col: 60 });
+    grid.apply(&TerminalCommand::EnterAltScreen);
+    grid.resize(20, 5);
+    grid.apply(&TerminalCommand::LeaveAltScreen);
+
+    grid.apply(&TerminalCommand::EraseInDisplay(1));
+    grid.apply(&TerminalCommand::EraseInLine(1));
+    grid.apply(&TerminalCommand::EraseInDisplay(0));
+    grid.apply(&TerminalCommand::EraseInLine(0));
+}
+
+// === Erasing while the cursor waits past the last column ===
+
+/// Printing into the last column leaves the cursor one past it, waiting to
+/// wrap. Erasing back to the cursor then walked off the end of the row.
+#[test]
+fn erase_to_cursor_survives_a_pending_wrap() {
+    let mut grid = Grid::new(4, 2);
+    for c in "abcd".chars() {
+        grid.apply(&TerminalCommand::Print(c));
+    }
+
+    grid.apply(&TerminalCommand::EraseInLine(1));
+
+    for cell in &grid.cells()[0] {
+        assert_eq!(cell.character, ' ');
+    }
+}
+
+#[test]
+fn erase_from_cursor_survives_a_pending_wrap() {
+    let mut grid = Grid::new(4, 2);
+    for c in "abcd".chars() {
+        grid.apply(&TerminalCommand::Print(c));
+    }
+
+    grid.apply(&TerminalCommand::EraseInLine(0));
+
+    assert_eq!(grid.cells()[0][0].character, 'a');
 }

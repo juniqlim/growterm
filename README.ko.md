@@ -22,7 +22,7 @@
 - **복사 모드** — Vim 스타일 복사 모드 (Cmd+Shift+C), hjkl 내비게이션
 - **마우스 선택 & 클립보드** — 와이드 문자 인식 드래그 선택, Cmd+C/V, Cmd+A로 입력 줄 복사
 - **URL 하이라이트** — Cmd+호버로 URL 밑줄 표시 및 감지
-- **뽀모도로 타이머** — 설정 가능한 작업/휴식 사이클, 입력 차단 (기본 25분/3분)
+- **뽀모도로 타이머** — 설정 가능한 작업/휴식 사이클, 입력 차단 (기본 25분/3분), 메뉴에서 리셋
 - **응답 타이머** — 탭별 명령 응답 시간 측정
 - **코칭** — AI 코칭 레이어, 자동 줄바꿈 (Claude CLI 사용)
 - **폰트 줌** — Cmd+=/- 로 크기 조절 (8pt–72pt)
@@ -46,6 +46,44 @@
 | Cmd+Home / End | 최상단 / 최하단 스크롤 |
 | Cmd+Click | 커서 아래 URL 열기 |
 | `` ` `` 또는 Cmd+Shift+C | 복사 모드 진입 / 종료 |
+| Cmd+P | 뽀모도로 타이머 토글 |
+| Cmd+R | 응답 타이머 토글 |
+| Cmd+Shift+R | 설정 리로드 |
+
+AI 코칭, 반투명 모드, 뽀모도로 리셋은 전용 키가 없다. View 메뉴에서 실행한다.
+
+### 리눅스에서
+
+GNOME과 X11이 Super 키를 가져가므로, 단축키는 Ctrl과 Alt 위에 놓인다.
+메뉴바도 없어서, 토글들과 뽀모도로 리셋은 독 아이콘 우클릭 메뉴에 있다.
+
+| 단축키 | 동작 |
+|---|---|
+| Ctrl+C | 선택 영역 복사 |
+| Ctrl+V | 붙여넣기 |
+| Ctrl+A | 입력 줄 클립보드 복사 |
+| Ctrl+Shift+N | 새 창 |
+| Ctrl+Shift+T | 새 탭 |
+| Ctrl+Shift+W | 탭 닫기 |
+| Ctrl+Shift+F | 검색 |
+| Alt+1–9 | 탭 번호로 전환 |
+| Alt+[ / Alt+] | 이전 / 다음 탭 |
+| Ctrl+= / Ctrl+- | 줌 인 / 아웃 |
+| Ctrl+Shift+PageUp/Down | 한 페이지 스크롤 |
+| Ctrl+Shift+Home / End | 최상단 / 최하단 스크롤 |
+| Ctrl+Shift+P | 뽀모도로 타이머 토글 |
+| Ctrl+Shift+R | 응답 타이머 토글 |
+| Ctrl+Shift+K | AI 코칭 토글 |
+| Ctrl+Shift+O | 반투명 모드 토글 |
+| Ctrl+Shift+L | 설정 리로드 |
+
+**Ctrl+C는 선택 영역이 있을 때만 복사한다.** 선택이 없으면 SIGINT 그대로라,
+폭주하는 프로그램은 여전히 멈출 수 있다. Ctrl+V와 Ctrl+A는 그런 구분이
+불가능해서 셸의 literal-next와 줄 맨 앞 이동을 가린다. 그 둘을 남겨두고 싶으면
+Ctrl+Shift+C/V/A가 같은 일을 한다.
+
+복사 모드는 `` ` ``로 진입한다. Ctrl+Shift+C가 복사이므로 Cmd+Shift+C에
+대응하는 리눅스 키는 없다.
 
 ### 복사 모드
 
@@ -64,13 +102,14 @@
 font_family = "FiraCodeNerdFontMono-Retina"  # 폰트 이름
 font_size = 32.0                              # 폰트 크기 (pt)
 pomodoro = false                              # 뽀모도로 타이머 활성화
-pomodoro_work_minutes = 25                    # 작업 시간 (분)
-pomodoro_break_minutes = 3                    # 휴식 시간 (분)
+pomodoro_work_seconds = 1500                  # 작업 시간 (초)
+pomodoro_break_seconds = 180                  # 휴식 시간 (초)
 response_timer = false                        # 응답 타이머 활성화
 coaching = true                               # AI 코칭 활성화
 coaching_command = "claude -p ..."            # 커스텀 코칭 명령어
 transparent_tab_bar = false                   # 탭/타이틀바 투명화
 header_opacity = 0.8                          # 탭바 불투명도 (0.0–1.0)
+unfocused_tint = 0.25                         # 포커스 잃은 창을 회색으로 (0.0 = 끄기)
 window_width = 800                            # 초기 윈도우 너비
 window_height = 600                           # 초기 윈도우 높이
 window_x = 100                                # 윈도우 x 위치
@@ -83,6 +122,7 @@ visual = "v"
 half_page_down = ["h", "d"]
 half_page_up = ["l", "u"]
 yank = "y"
+open_url = "o"
 exit = ["q", "Escape", "`"]
 ```
 
