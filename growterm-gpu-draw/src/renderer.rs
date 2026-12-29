@@ -106,7 +106,14 @@ fn push_glyph_quad(
     verts.push(GlyphVertex { position: [gx, gy + gh], tex_coords: [region.u0, region.v1], color });
 }
 
+// 물리 픽셀 크기다. Retina(2x)에서 24px은 12pt로 보인다.
+#[cfg(target_os = "macos")]
+const TAB_FONT_SIZE: f32 = 24.0;
+#[cfg(target_os = "macos")]
+const TAB_BAR_PADDING: f32 = 8.0;
+#[cfg(not(target_os = "macos"))]
 const TAB_FONT_SIZE: f32 = 12.8;
+#[cfg(not(target_os = "macos"))]
 const TAB_BAR_PADDING: f32 = 6.4;
 
 /// Tab bar rendering info passed from the app layer.
@@ -1613,4 +1620,15 @@ mod tests {
         assert_eq!(mode, wgpu::CompositeAlphaMode::Opaque);
     }
 
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn tab_labels_are_24px_on_macos() {
+        assert_eq!((TAB_FONT_SIZE, TAB_BAR_PADDING), (24.0, 8.0));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn tab_labels_stay_compact_off_macos() {
+        assert_eq!((TAB_FONT_SIZE, TAB_BAR_PADDING), (12.8, 6.4));
+    }
 }
