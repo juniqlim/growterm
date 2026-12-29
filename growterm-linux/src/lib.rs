@@ -5,7 +5,7 @@ mod window;
 
 pub use event::{AppEvent, KeyEventType, Modifiers};
 pub use key_convert::convert_key;
-pub use window::{run, MacWindow};
+pub use window::{run, spawn_window, MacWindow};
 
 /// Tabs are switched with Alt+1~9 here, so labels carry the Alt key symbol.
 /// The bundled Fira Code Nerd Font has U+2387; the Hangul fallback does not,

@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{Theme, Window, WindowAttributes, WindowId};
 
@@ -110,6 +111,11 @@ impl MacWindow {
         self.window.set_visible(true);
     }
 
+    /// Close this window only. The app ends with its last window.
+    pub fn close(&self) {
+        post(UserEvent::CloseWindow(self.window.id()));
+    }
+
     pub fn set_pointing_hand_cursor(&self, _enabled: bool) {}
 
     fn copy_mode_enabled(&self) -> bool {
@@ -136,29 +142,128 @@ impl HasDisplayHandle for MacWindow {
     }
 }
 
-struct GrowtermApp<F>
+type Setup = Box<dyn FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>)>;
+type SendSetup = Box<dyn FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + Send>;
+
+/// What the app threads ask of the event loop. Windows can only be created
+/// there, so the request has to travel to it.
+enum UserEvent {
+    SpawnWindow {
+        size: (f64, f64),
+        position: Option<(f64, f64)>,
+        setup: SendSetup,
+    },
+    CloseWindow(WindowId),
+}
+
+static EVENT_LOOP: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+
+fn post(event: UserEvent) {
+    let Some(proxy) = EVENT_LOOP.get() else { return };
+    let proxy = proxy.lock().unwrap_or_else(|e| e.into_inner());
+    // Fails only once the loop has ended, and the windows with it.
+    let _ = proxy.send_event(event);
+}
+
+/// Open another window in this process. `setup` runs on the event loop's
+/// thread, as it does for the first window in [`run`].
+pub fn spawn_window<F>(size: (f64, f64), position: Option<(f64, f64)>, setup: F)
 where
-    F: FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + 'static,
+    F: FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + Send + 'static,
 {
-    setup: Option<F>,
-    window_size: (f64, f64),
-    window_position: Option<(f64, f64)>,
-    window: Option<Arc<MacWindow>>,
-    sender: Option<mpsc::Sender<AppEvent>>,
+    post(UserEvent::SpawnWindow {
+        size,
+        position,
+        setup: Box::new(setup),
+    });
+}
+
+/// Forget a window. True when none are left and the app should end.
+fn remove_window<T>(windows: &mut HashMap<WindowId, T>, id: WindowId) -> bool {
+    windows.remove(&id);
+    windows.is_empty()
+}
+
+/// The first window, waiting for the event loop to be ready for it.
+struct FirstWindow {
+    size: (f64, f64),
+    position: Option<(f64, f64)>,
+    setup: Setup,
+}
+
+struct GrowtermApp {
+    first: Option<FirstWindow>,
+    windows: HashMap<WindowId, WindowState>,
+}
+
+impl GrowtermApp {
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        size: (f64, f64),
+        position: Option<(f64, f64)>,
+        setup: Setup,
+    ) -> Result<(), winit::error::OsError> {
+        let mut attrs = WindowAttributes::default()
+            .with_title("growterm")
+            .with_theme(Some(Theme::Dark))
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_visible(false);
+        if let Some((x, y)) = position {
+            attrs = attrs.with_position(LogicalPosition::new(x, y));
+        }
+
+        let raw_window = event_loop.create_window(attrs)?;
+        raw_window.set_ime_allowed(true);
+        let id = raw_window.id();
+        let window = Arc::new(MacWindow::new(raw_window));
+        let (tx, rx) = mpsc::channel();
+        let _ = window.sender.set(tx.clone());
+
+        setup(window.clone(), rx);
+
+        window.show();
+        window.request_redraw();
+        self.windows.insert(id, WindowState::new(window, tx));
+        Ok(())
+    }
+
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        // The app thread still holds the window, so take it off the screen
+        // now rather than whenever that thread lets go.
+        if let Some(state) = self.windows.get(&id) {
+            state.window.window.set_visible(false);
+        }
+        if remove_window(&mut self.windows, id) {
+            event_loop.exit();
+        }
+    }
+}
+
+/// One window's input state.
+struct WindowState {
+    window: Arc<MacWindow>,
+    sender: mpsc::Sender<AppEvent>,
     modifiers: ModifiersState,
     cursor_position: (f64, f64),
     mouse_left_pressed: bool,
     ime_composing: bool,
 }
 
-impl<F> GrowtermApp<F>
-where
-    F: FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + 'static,
-{
-    fn send(&self, event: AppEvent) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(event);
+impl WindowState {
+    fn new(window: Arc<MacWindow>, sender: mpsc::Sender<AppEvent>) -> Self {
+        Self {
+            window,
+            sender,
+            modifiers: ModifiersState::empty(),
+            cursor_position: (0.0, 0.0),
+            mouse_left_pressed: false,
+            ime_composing: false,
         }
+    }
+
+    fn send(&self, event: AppEvent) {
+        let _ = self.sender.send(event);
     }
 
     fn current_modifiers(&self) -> Modifiers {
@@ -170,53 +275,51 @@ where
     }
 }
 
-impl<F> ApplicationHandler for GrowtermApp<F>
-where
-    F: FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + 'static,
-{
+impl ApplicationHandler<UserEvent> for GrowtermApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+        if let Some(first) = self.first.take() {
+            self.open_window(event_loop, first.size, first.position, first.setup)
+                .expect("create linux window");
         }
+    }
 
-        let mut attrs = WindowAttributes::default()
-            .with_title("growterm")
-            .with_theme(Some(Theme::Dark))
-            .with_inner_size(LogicalSize::new(self.window_size.0, self.window_size.1))
-            .with_visible(false);
-        if let Some((x, y)) = self.window_position {
-            attrs = attrs.with_position(LogicalPosition::new(x, y));
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::SpawnWindow {
+                size,
+                position,
+                setup,
+            } => {
+                // The other windows are still in use; do not take them down.
+                if let Err(e) = self.open_window(event_loop, size, position, setup) {
+                    eprintln!("growterm: cannot open a window: {e}");
+                }
+            }
+            UserEvent::CloseWindow(id) => self.close_window(event_loop, id),
         }
-
-        let raw_window = event_loop
-            .create_window(attrs)
-            .expect("create linux window");
-        raw_window.set_ime_allowed(true);
-        let window = Arc::new(MacWindow::new(raw_window));
-        let (tx, rx) = mpsc::channel();
-        let _ = window.sender.set(tx.clone());
-        self.sender = Some(tx);
-
-        if let Some(setup) = self.setup.take() {
-            setup(window.clone(), rx);
-        }
-
-        window.show();
-        window.request_redraw();
-        self.window = Some(window);
     }
 
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        if matches!(event, WindowEvent::CloseRequested) {
+            state.send(AppEvent::CloseRequested);
+            self.close_window(event_loop, window_id);
+            return;
+        }
+        state.handle(event);
+    }
+}
+
+impl WindowState {
+    fn handle(&mut self, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => {
-                self.send(AppEvent::CloseRequested);
-                event_loop.exit();
-            }
             WindowEvent::Resized(size) => {
                 self.send(AppEvent::Resize(size.width.max(1), size.height.max(1)));
             }
@@ -256,16 +359,8 @@ where
                 let characters = event.text.as_ref().map(|text| text.to_string());
                 let context = KeyContext {
                     ime_composing: self.ime_composing,
-                    has_selection: self
-                        .window
-                        .as_ref()
-                        .map(|window| window.has_selection())
-                        .unwrap_or(false),
-                    copy_mode: self
-                        .window
-                        .as_ref()
-                        .map(|window| window.copy_mode_enabled())
-                        .unwrap_or(false),
+                    has_selection: self.window.has_selection(),
+                    copy_mode: self.window.copy_mode_enabled(),
                 };
                 if let Some(event) = key_event(
                     keycode,
@@ -329,17 +424,17 @@ pub fn run(
     window_position: Option<(f64, f64)>,
     setup: impl FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + 'static,
 ) {
-    let event_loop = EventLoop::new().expect("create linux event loop");
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .expect("create linux event loop");
+    let _ = EVENT_LOOP.set(Mutex::new(event_loop.create_proxy()));
     let mut app = GrowtermApp {
-        setup: Some(setup),
-        window_size,
-        window_position,
-        window: None,
-        sender: None,
-        modifiers: ModifiersState::empty(),
-        cursor_position: (0.0, 0.0),
-        mouse_left_pressed: false,
-        ime_composing: false,
+        first: Some(FirstWindow {
+            size: window_size,
+            position: window_position,
+            setup: Box::new(setup),
+        }),
+        windows: HashMap::new(),
     };
     event_loop.run_app(&mut app).expect("run linux event loop");
 }
@@ -510,6 +605,28 @@ fn convert_modifiers(modifiers: ModifiersState) -> Modifiers {
 mod tests {
     use super::*;
     use crate::key_convert::keycode as kc;
+
+    #[test]
+    fn closing_one_of_several_windows_keeps_the_app_running() {
+        let mut windows = HashMap::from([(WindowId::from(1), ()), (WindowId::from(2), ())]);
+        assert!(!remove_window(&mut windows, WindowId::from(1)));
+        assert!(windows.contains_key(&WindowId::from(2)));
+    }
+
+    #[test]
+    fn closing_the_last_window_ends_the_app() {
+        let mut windows = HashMap::from([(WindowId::from(1), ())]);
+        assert!(remove_window(&mut windows, WindowId::from(1)));
+    }
+
+    #[test]
+    fn closing_a_window_twice_leaves_the_others_alone() {
+        // The close button removes the window, then its app thread asks again.
+        let mut windows = HashMap::from([(WindowId::from(1), ()), (WindowId::from(2), ())]);
+        remove_window(&mut windows, WindowId::from(1));
+        assert!(!remove_window(&mut windows, WindowId::from(1)));
+        assert_eq!(windows.len(), 1);
+    }
 
     const CTRL_SHIFT: Modifiers = Modifiers::CONTROL.union(Modifiers::SHIFT);
 
