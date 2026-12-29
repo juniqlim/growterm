@@ -17,7 +17,8 @@ impl io::Read for PtyReader {
 /// PTY write end + resize control. Stays on main thread.
 pub struct PtyWriter {
     writer: Arc<Mutex<Box<dyn io::Write + Send>>>,
-    master: Box<dyn portable_pty::MasterPty + Send>,
+    /// `None` only for a [`PtyWriter::detached`] writer.
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 
@@ -77,8 +78,23 @@ impl PtyResponder {
 }
 
 impl PtyWriter {
+    /// A writer with no pty or shell behind it: writes are discarded and
+    /// resizing does nothing. For unit tests that need a tab but no terminal;
+    /// opening many ptys in parallel can hang in macOS's `openpty`.
+    #[doc(hidden)]
+    pub fn detached() -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(Box::new(io::sink()))),
+            master: None,
+            child: None,
+        }
+    }
+
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
-        self.master
+        let Some(master) = &self.master else {
+            return Ok(());
+        };
+        master
             .resize(PtySize {
                 rows,
                 cols,
@@ -159,7 +175,7 @@ pub fn spawn_with_cwd(
         PtyReader { inner: reader },
         PtyWriter {
             writer: shared_writer,
-            master: pair.master,
+            master: Some(pair.master),
             child: Some(child),
         },
     ))
@@ -250,6 +266,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         None
+    }
+
+    #[test]
+    fn detached_writer_works_without_a_shell() {
+        use std::io::Write;
+
+        let mut writer = super::PtyWriter::detached();
+        assert_eq!(writer.child_pid(), None);
+        writer.write_all(b"ls\n").unwrap();
+        writer.flush().unwrap();
+        writer.resize(10, 40).unwrap();
+        writer.responder().write_all_flush(b"ok").unwrap();
     }
 
     #[test]

@@ -1262,10 +1262,7 @@ mod tests {
             palette: TerminalPalette::default(),
         }));
         let dirty = Arc::new(AtomicBool::new(false));
-        // We can't create a real PtyWriter without spawning, so we test TabManager logic
-        // separately. For unit tests we'll test TabManager methods that don't need PtyWriter.
-        // Instead, create a stub by spawning a real PTY (acceptable for unit test).
-        let (_, pty_writer) = growterm_pty::spawn(24, 80).unwrap();
+        let pty_writer = growterm_pty::PtyWriter::detached();
         Tab {
             id: 0, // assigned by TabManager::add_tab
             terminal,
