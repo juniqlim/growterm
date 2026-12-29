@@ -507,7 +507,7 @@ impl TerminalView {
         self.ivars().ime_cursor_rect.replace(rect);
     }
 
-    fn send_event(&self, event: AppEvent) {
+    pub(crate) fn send_event(&self, event: AppEvent) {
         if let Some(ref sender) = *self.ivars().sender.borrow() {
             let _ = sender.send(event);
         }

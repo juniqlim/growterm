@@ -1,5 +1,16 @@
 use bitflags::bitflags;
 
+// --- Tile ---
+
+/// 화면을 `cols`x`rows`로 나눈 칸 하나. `row`는 위에서부터 센다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tile {
+    pub col: u8,
+    pub row: u8,
+    pub cols: u8,
+    pub rows: u8,
+}
+
 // --- Rgb ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

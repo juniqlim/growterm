@@ -17,6 +17,9 @@ pub use window::MacWindow;
 /// Tabs are switched with Cmd+1~9 here, so labels hint Cmd.
 pub const TAB_SHORTCUT_PREFIX: &str = "⌘";
 
+/// Windows are switched with Cmd+Option+1~9; titles show the number.
+pub const WINDOW_SHORTCUT_PREFIX: Option<&str> = Some("⌥⌘");
+
 /// The desktop's URL handler.
 pub const URL_OPENER: &str = "open";
 

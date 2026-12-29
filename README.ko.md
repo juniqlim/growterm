@@ -37,7 +37,10 @@
 | Cmd+T | 새 탭 |
 | Cmd+W | 탭 닫기 |
 | Cmd+1–9 | 탭 번호로 전환 |
+| Cmd+Option+1–9 | 창 번호로 전환 (창이 여럿이면 제목에 번호 표시) |
 | Cmd+Shift+[ / ] | 이전 / 다음 탭 |
+| Cmd+Shift+D | 탭을 창으로 나눠 배치: 2개는 좌우, 3~4개는 4등분 (5번째부터는 1번 탭 창에 남음) |
+| Cmd+Shift+M | 모든 창의 탭을 이 창으로 모으고, 나누기 전 크기로 되돌림 |
 | Cmd+C | 복사 |
 | Cmd+V | 붙여넣기 |
 | Cmd+A | 입력 줄 클립보드 복사 |
@@ -65,6 +68,7 @@ GNOME과 X11이 Super 키를 가져가므로, 단축키는 Ctrl과 Alt 위에 �
 | Ctrl+Shift+N | 새 창 |
 | Ctrl+Shift+T | 새 탭 |
 | Ctrl+Shift+W | 탭 닫기 |
+| Ctrl+Shift+M | 모든 창의 탭을 이 창으로 모으기 |
 | Ctrl+Shift+F | 검색 |
 | Alt+1–9 | 탭 번호로 전환 |
 | Alt+[ / Alt+] | 이전 / 다음 탭 |

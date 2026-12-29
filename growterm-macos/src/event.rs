@@ -44,6 +44,10 @@ pub enum AppEvent {
     /// 설정 파일 리로드
     /// 윈도우 포커스 획득/상실
     FocusChanged(bool),
+    /// 이 id의 창으로 탭을 모두 넘기고 닫으라는 요청
+    MergeInto(u64),
+    /// 다른 창이 넘긴 탭이 도착함
+    TabsReceived,
     ReloadConfig,
 }
 

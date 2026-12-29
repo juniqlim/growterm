@@ -107,6 +107,25 @@ impl MacWindow {
             .set_outer_position(PhysicalPosition::new(x as i32, y as i32));
     }
 
+    /// Hand this window's app thread an event.
+    pub fn send(&self, event: AppEvent) {
+        if let Some(sender) = self.sender.get() {
+            let _ = sender.send(event);
+        }
+    }
+
+    pub fn untile(&self) {}
+
+    /// Wayland does not let an app place its own windows, so there is no
+    /// tiling here.
+    pub fn can_tile(&self) -> bool {
+        false
+    }
+
+    pub fn tile(&self, _tile: growterm_types::Tile) {}
+
+    pub fn tile_on_screen_of(&self, _other: &MacWindow, _tile: growterm_types::Tile) {}
+
     pub fn show(&self) {
         self.window.set_visible(true);
     }
@@ -535,6 +554,8 @@ fn shortcut(
             | kc::PAGE_DOWN
             | kc::HOME
             | kc::END => return Some(Shortcut::AsSuper(Modifiers::SUPER)),
+            // Gather every window's tabs, which growterm-app reads on SHIFT
+            kc::ANSI_M => return Some(Shortcut::AsSuper(Modifiers::SUPER | Modifiers::SHIFT)),
             _ => return None,
         }
     }
@@ -789,6 +810,8 @@ mod tests {
         for key in [kc::ANSI_N, kc::ANSI_T, kc::ANSI_W] {
             assert_eq!(remapped(key, CTRL_SHIFT), Modifiers::SUPER);
         }
+        // growterm-app reads merging windows on SHIFT
+        assert_eq!(remapped(kc::ANSI_M, CTRL_SHIFT), Modifiers::SUPER | Modifiers::SHIFT);
     }
 
     #[test]

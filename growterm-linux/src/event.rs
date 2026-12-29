@@ -26,6 +26,10 @@ pub enum AppEvent {
     ToggleTransparentTabBar,
     /// Window gained or lost focus
     FocusChanged(bool),
+    /// 이 id의 창으로 탭을 모두 넘기고 닫으라는 요청
+    MergeInto(u64),
+    /// 다른 창이 넘긴 탭이 도착함
+    TabsReceived,
     ReloadConfig,
 }
 

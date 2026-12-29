@@ -12,5 +12,8 @@ pub use window::{run, spawn_window, MacWindow};
 /// but it never gets asked for this one.
 pub const TAB_SHORTCUT_PREFIX: &str = "\u{2387}";
 
+/// No shortcut picks a window by number here.
+pub const WINDOW_SHORTCUT_PREFIX: Option<&str> = None;
+
 /// The desktop's URL handler.
 pub const URL_OPENER: &str = "xdg-open";

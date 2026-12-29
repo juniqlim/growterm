@@ -597,6 +597,55 @@ pub fn run(
                         continue;
                     }
 
+                    // Cmd+Shift+D: 탭들을 창으로 나눠 모니터에 나란히 놓는다
+                    if keycode == kc::ANSI_D && modifiers.contains(Modifiers::SHIFT) {
+                        if event_type != growterm_types::KeyEventType::Press || !window.can_tile() {
+                            continue;
+                        }
+                        save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
+                        let Some(split) = tabs.split_into_tiles() else { continue };
+                        let count = split.detached.len() + 1;
+                        window.tile(crate::tab::tile_at(0, count));
+                        for (i, tab) in split.detached.into_iter().enumerate() {
+                            let index = i + 1;
+                            let cfg = config.clone();
+                            let origin = window.clone();
+                            crate::platform::spawn_window(config.window_size(), None, move |window, rx| {
+                                window.tile_on_screen_of(&origin, crate::tab::tile_at(index, count));
+                                launch_window(window.clone(), rx, cfg, Some(tab), None);
+                                // 새 창은 뜰 때마다 포커스를 가져가므로 모두 뜬 뒤로 미뤄진다.
+                                if index == split.focus {
+                                    window.focus();
+                                }
+                            });
+                        }
+                        if split.focus == 0 {
+                            window.focus();
+                        }
+                        restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                        // 창 크기가 그대로면 Resize가 오지 않으므로 직접 늘린다.
+                        if !tabs.show_tab_bar() {
+                            grow_into_tab_bar(&mut tabs, &drawer, &window, title_bar_height);
+                        }
+                        do_render!();
+                        continue;
+                    }
+
+                    // Cmd+Shift+M: 모든 창의 탭을 이 창으로 모은다
+                    if keycode == kc::ANSI_M && modifiers.contains(Modifiers::SHIFT) {
+                        let windows = crate::window_registry::windows();
+                        let others: Vec<_> = windows.ids().into_iter().filter(|id| *id != window_id).collect();
+                        if event_type != growterm_types::KeyEventType::Press || others.is_empty() {
+                            continue;
+                        }
+                        tabs.set_origin(window_id);
+                        window.untile();
+                        for other in others.into_iter().filter_map(|id| windows.get(id)) {
+                            other.send(AppEvent::MergeInto(window_id));
+                        }
+                        continue;
+                    }
+
                     // Cmd+T: new tab (inherit CWD from active tab)
                     if keycode == kc::ANSI_T {
                         let (cw, ch) = drawer.cell_size();
@@ -687,8 +736,8 @@ pub fn run(
                         }
                     }
 
-                    // Cmd+1~9: switch to tab by number
-                    let tab_num = match keycode {
+                    // Cmd+1~9: switch to tab by number, Cmd+Option+1~9: 창
+                    let number = match keycode {
                         k if k == kc::ANSI_1 => Some(0),
                         k if k == kc::ANSI_2 => Some(1),
                         k if k == kc::ANSI_3 => Some(2),
@@ -700,7 +749,16 @@ pub fn run(
                         k if k == kc::ANSI_9 => Some(8),
                         _ => None,
                     };
-                    if let Some(idx) = tab_num {
+                    if let Some(idx) = number.filter(|_| modifiers.contains(Modifiers::ALT)) {
+                        let windows = crate::window_registry::windows();
+                        let target = windows.ids().get(idx).copied();
+                        if let Some((id, target)) = target.and_then(|id| Some((id, windows.get(id)?))) {
+                            target.focus();
+                            last_cwd().touch(id);
+                        }
+                        continue;
+                    }
+                    if let Some(idx) = number {
                         if idx < tabs.tab_count() {
                             save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
                             tabs.switch_to(idx);
@@ -1413,7 +1471,7 @@ pub fn run(
                 }
                 // Update window title with pomodoro + global avg
                 if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
                 {
                     window.set_title(&title);
                 }
@@ -1497,7 +1555,7 @@ pub fn run(
                 }
                 config.save();
                 if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
                 {
                     window.set_title(&title);
                 }
@@ -1505,7 +1563,7 @@ pub fn run(
             AppEvent::ResetPomodoro => {
                 pomodoro.reset(&tab_scrollback_lens(&tabs));
                 if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
                 {
                     window.set_title(&title);
                 }
@@ -1519,7 +1577,7 @@ pub fn run(
                 config.save();
                 window.set_response_timer_checked(response_timer_enabled);
                 if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
                 {
                     window.set_title(&title);
                 }
@@ -1531,7 +1589,7 @@ pub fn run(
                 config.save();
                 window.set_coaching_checked(coaching_enabled);
                 if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs))
+                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
                 {
                     window.set_title(&title);
                 }
@@ -1551,6 +1609,40 @@ pub fn run(
             }
             AppEvent::FocusChanged(focused) => {
                 window_focused = focused;
+                do_render!();
+            }
+            AppEvent::MergeInto(target) => {
+                let windows = crate::window_registry::windows();
+                let Some(receiver) = windows.get(target) else { continue };
+                save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
+                let active = tabs.active_index();
+                match windows.hand_over(window_id, target, tabs.take_all()) {
+                    Ok(()) => {
+                        receiver.send(AppEvent::TabsReceived);
+                        window.close();
+                        break;
+                    }
+                    Err(returned) => {
+                        tabs.insert_from(window_id, returned);
+                        tabs.switch_to(active);
+                    }
+                }
+            }
+            AppEvent::TabsReceived => {
+                for (from, mut received) in crate::window_registry::windows().take_received(window_id) {
+                    for tab in &mut received {
+                        tab.set_window(window.clone());
+                        tab.response_timer.set_enabled(response_timer_enabled);
+                    }
+                    tabs.insert_from(from, received);
+                }
+                // 끌던 탭의 순번이 달라졌을 수 있다.
+                tab_dragging = None;
+                let (cw, ch) = drawer.cell_size();
+                let (w, h) = window.inner_size();
+                let cols = (w as f32 / cw).floor().max(1.0) as u16;
+                let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
+                resize_all_tabs(&mut tabs, cols, rows);
                 do_render!();
             }
             AppEvent::ReloadConfig => {
@@ -1816,7 +1908,22 @@ fn ime_cursor_rect_pixels(
     Some((col as f32 * cell_w, y_offset + row as f32 * cell_h, cell_w, cell_h))
 }
 
-fn build_title(pomodoro: &Pomodoro, tabs: &TabManager) -> String {
+/// 창이 여럿이면 제목 앞에 그 창으로 가는 단축키를 붙인다. `ids`는 창 번호 순서다.
+fn with_window_number(
+    title: String,
+    prefix: Option<&str>,
+    ids: &[crate::window_registry::WindowId],
+    id: crate::window_registry::WindowId,
+) -> String {
+    match (prefix, ids.iter().position(|i| *i == id)) {
+        (Some(prefix), Some(index)) if ids.len() > 1 && index < 9 => {
+            format!("{prefix}{} {title}", index + 1)
+        }
+        _ => title,
+    }
+}
+
+fn build_title(pomodoro: &Pomodoro, tabs: &TabManager, window_id: crate::window_registry::WindowId) -> String {
     use std::time::Duration;
     let mut total_sum = Duration::ZERO;
     let mut total_count = 0u32;
@@ -1834,12 +1941,14 @@ fn build_title(pomodoro: &Pomodoro, tabs: &TabManager) -> String {
     } else {
         None
     };
-    match (pomodoro.display_text(), avg_text) {
+    let title = match (pomodoro.display_text(), avg_text) {
         (Some(p), Some(a)) => format!("{p} | {a}"),
         (Some(p), None) => p,
         (None, Some(a)) => a,
         (None, None) => "growTerm".to_string(),
-    }
+    };
+    let ids = crate::window_registry::windows().ids();
+    with_window_number(title, crate::platform::WINDOW_SHORTCUT_PREFIX, &ids, window_id)
 }
 
 
@@ -2291,6 +2400,16 @@ mod tests {
         let text = extract_grid_text(&grid, 1);
         assert!(!text.contains("old1"), "should not contain old1, got: {text}");
         assert!(text.contains("new2"));
+    }
+
+    #[test]
+    fn title_shows_the_window_number_only_when_there_is_a_choice() {
+        let title = |ids: &[u64], id| with_window_number("growTerm".into(), Some("⌥⌘"), ids, id);
+        assert_eq!(title(&[7], 7), "growTerm");
+        assert_eq!(title(&[7, 9], 9), "⌥⌘2 growTerm");
+        // 10번째부터는 단축키가 없다
+        assert_eq!(title(&(1..=10).collect::<Vec<_>>(), 10), "growTerm");
+        assert_eq!(with_window_number("growTerm".into(), None, &[7, 9], 9), "growTerm");
     }
 
     #[test]

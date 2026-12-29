@@ -11,7 +11,7 @@ use growterm_grid::Grid;
 use crate::platform::MacWindow;
 use growterm_pty::PtyWriter;
 use growterm_render_cmd::TerminalPalette;
-use growterm_types::{Rgb, TerminalCommand};
+use growterm_types::{Rgb, TerminalCommand, Tile};
 use growterm_vt_parser::VtParser;
 
 use crate::copy_mode::CopyMode;
@@ -20,6 +20,10 @@ use crate::selection::Selection;
 
 pub struct Tab {
     pub id: u64,
+    /// 창들을 모을 때 이 탭이 있던 창. 탭을 창 순서로 늘어놓는 데 쓴다.
+    pub origin: u64,
+    /// 창으로 나눌 때 칸이 모자라 첫 창에 남은 탭. 모을 때 맨 뒤로 간다.
+    overflow: bool,
     pub terminal: Arc<Mutex<TerminalState>>,
     pub pty_writer: PtyWriter,
     pub dirty: Arc<AtomicBool>,
@@ -41,6 +45,26 @@ pub struct TerminalState {
     pub grid: Grid,
     pub vt_parser: VtParser,
     pub palette: TerminalPalette,
+}
+
+/// 한 번에 나란히 놓는 창의 최대 개수.
+const MAX_TILES: usize = 4;
+
+/// 탭들을 창으로 나눈 결과. 첫 칸은 원래 창이, 그다음 칸들은 `detached`가 차지한다.
+pub struct TileSplit {
+    pub detached: Vec<Tab>,
+    /// 보던 탭이 놓일 칸
+    pub focus: usize,
+}
+
+/// `count`개 창 중 `index`번째가 놓일 칸. 둘이면 좌우로, 그보다 많으면 4등분.
+pub fn tile_at(index: usize, count: usize) -> Tile {
+    Tile {
+        col: (index % 2) as u8,
+        row: (index / 2) as u8,
+        cols: 2,
+        rows: if count <= 2 { 1 } else { 2 },
+    }
 }
 
 pub struct TabManager {
@@ -186,6 +210,52 @@ impl TabManager {
             self.active -= 1;
         }
         Some(tab)
+    }
+
+    /// 2~4번 탭을 떼어낸다. 5번부터는 1번 탭과 함께 남는다.
+    /// 나눌 탭이 없으면 `None`.
+    pub fn split_into_tiles(&mut self) -> Option<TileSplit> {
+        let count = self.tabs.len().min(MAX_TILES);
+        if count < 2 {
+            return None;
+        }
+        let focus = if self.active < count { self.active } else { 0 };
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.overflow = i >= count;
+        }
+        let detached = self.tabs.drain(1..count).collect();
+        self.active = 0;
+        Some(TileSplit { detached, focus })
+    }
+
+    pub fn set_origin(&mut self, origin: u64) {
+        for tab in &mut self.tabs {
+            tab.origin = origin;
+        }
+    }
+
+    pub fn take_all(&mut self) -> Vec<Tab> {
+        self.active = 0;
+        std::mem::take(&mut self.tabs)
+    }
+
+    /// `origin` 창에서 온 탭들을 창 순서에 맞는 자리에 넣는다. 보던 탭은 그대로다.
+    pub fn insert_from(&mut self, origin: u64, tabs: Vec<Tab>) {
+        for mut tab in tabs {
+            tab.id = self.next_id;
+            tab.origin = origin;
+            self.next_id += 1;
+            let order = |tab: &Tab| (tab.overflow, tab.origin);
+            let at = self
+                .tabs
+                .iter()
+                .position(|other| order(other) > order(&tab))
+                .unwrap_or(self.tabs.len());
+            if !self.tabs.is_empty() && at <= self.active {
+                self.active += 1;
+            }
+            self.tabs.insert(at, tab);
+        }
     }
 
     pub fn close_active(&mut self) -> Option<Tab> {
@@ -409,6 +479,8 @@ impl Tab {
 
         Ok(Tab {
             id: 0, // assigned by TabManager::add_tab
+            origin: 0,
+            overflow: false,
             terminal,
             pty_writer,
             dirty,
@@ -1358,6 +1430,8 @@ mod tests {
         let pty_writer = growterm_pty::PtyWriter::detached();
         Tab {
             id: 0, // assigned by TabManager::add_tab
+            origin: 0,
+            overflow: false,
             terminal,
             pty_writer,
             dirty,
@@ -1881,6 +1955,117 @@ mod tests {
         assert_eq!(mgr.index_of(id), Some(0));
         mgr.close_tab(0);
         assert_eq!(mgr.index_of(id), None);
+    }
+
+    /// 탭 `count`개 중 `active`를 보던 상태에서 나눈 결과:
+    /// (남은 탭 id, 떼어낸 탭 id, 포커스할 칸, 남은 창의 활성 탭 id)
+    fn split(count: usize, active: usize) -> Option<(Vec<u64>, Vec<u64>, usize, u64)> {
+        let mut mgr = TabManager::new();
+        for _ in 0..count {
+            mgr.add_tab(dummy_tab());
+        }
+        mgr.switch_to(active);
+        let split = mgr.split_into_tiles();
+        let left: Vec<u64> = mgr.tabs().iter().map(|t| t.id).collect();
+        let Some(split) = split else {
+            assert_eq!(left.len(), count, "나누지 않으면 탭도 그대로다");
+            return None;
+        };
+        let detached = split.detached.iter().map(|t| t.id).collect();
+        Some((left, detached, split.focus, mgr.active_tab().unwrap().id))
+    }
+
+    #[test]
+    fn a_single_tab_is_not_split() {
+        assert_eq!(split(0, 0), None);
+        assert_eq!(split(1, 0), None);
+    }
+
+    #[test]
+    fn up_to_four_tabs_each_get_a_window() {
+        assert_eq!(split(2, 1), Some((vec![0], vec![1], 1, 0)));
+        assert_eq!(split(3, 0), Some((vec![0], vec![1, 2], 0, 0)));
+        assert_eq!(split(4, 2), Some((vec![0], vec![1, 2, 3], 2, 0)));
+    }
+
+    #[test]
+    fn tabs_past_the_fourth_stay_with_the_first() {
+        assert_eq!(split(6, 3), Some((vec![0, 4, 5], vec![1, 2, 3], 3, 0)));
+        // 남는 탭을 보고 있었어도 1번 탭을 보여 1~4번이 한눈에 보이게 한다
+        assert_eq!(split(6, 5), Some((vec![0, 4, 5], vec![1, 2, 3], 0, 0)));
+    }
+
+    #[test]
+    fn two_windows_go_side_by_side_and_more_fill_quarters() {
+        let at = |index, count| {
+            let t = tile_at(index, count);
+            (t.col, t.row, t.cols, t.rows)
+        };
+        assert_eq!([at(0, 2), at(1, 2)], [(0, 0, 2, 1), (1, 0, 2, 1)]);
+        let quarters = [(0, 0, 2, 2), (1, 0, 2, 2), (0, 1, 2, 2), (1, 1, 2, 2)];
+        assert_eq!([at(0, 4), at(1, 4), at(2, 4), at(3, 4)], quarters);
+        assert_eq!([at(0, 3), at(1, 3), at(2, 3)], quarters[..3]);
+    }
+
+    #[test]
+    fn merged_tabs_line_up_by_window_whatever_order_they_arrive_in() {
+        // 창 2에서 모은다. 창 3이 창 1보다 먼저 도착한다.
+        let mut mgr = two_tabs();
+        let own: Vec<u64> = mgr.tabs().iter().map(|t| t.id).collect();
+        mgr.switch_to(1);
+        mgr.set_origin(2);
+        mgr.insert_from(3, vec![dummy_tab()]);
+        assert_eq!(mgr.active_tab().unwrap().id, own[1]);
+        mgr.insert_from(1, vec![dummy_tab(), dummy_tab()]);
+        assert_eq!(mgr.active_tab().unwrap().id, own[1], "보던 탭을 유지한다");
+
+        let origins: Vec<u64> = mgr.tabs().iter().map(|t| t.origin).collect();
+        assert_eq!(origins, [1, 1, 2, 2, 3]);
+        assert_eq!([mgr.tabs()[2].id, mgr.tabs()[3].id], own[..]);
+        let mut ids: Vec<u64> = mgr.tabs().iter().map(|t| t.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "id가 겹치지 않는다");
+    }
+
+    #[test]
+    fn splitting_and_merging_brings_the_order_back() {
+        for receiver in 0..4 {
+            let mut first = TabManager::new();
+            for i in 0..6 {
+                let mut tab = dummy_tab();
+                tab.response_timer.set_enabled(i % 2 == 0);
+                first.add_tab(tab);
+            }
+            // 탭은 옮겨질 때 id가 바뀌므로 터미널로 알아본다
+            let terminals = |m: &TabManager| -> Vec<_> {
+                m.tabs().iter().map(|t| Arc::as_ptr(&t.terminal)).collect()
+            };
+            let before = terminals(&first);
+            let split = first.split_into_tiles().unwrap();
+            let mut windows = vec![first];
+            for tab in split.detached {
+                let mut mgr = TabManager::new();
+                mgr.add_tab(tab);
+                windows.push(mgr);
+            }
+            let mut merged = windows.remove(receiver);
+            merged.set_origin(receiver as u64);
+            let origins = (0..4).filter(|i| *i != receiver);
+            for (origin, mut window) in origins.zip(windows).collect::<Vec<_>>().into_iter().rev() {
+                merged.insert_from(origin as u64, window.take_all());
+            }
+            assert_eq!(terminals(&merged), before, "{receiver}번 창에서 모음");
+        }
+    }
+
+    #[test]
+    fn taking_all_tabs_keeps_their_order() {
+        let mut mgr = two_tabs();
+        let ids: Vec<u64> = mgr.tabs().iter().map(|t| t.id).collect();
+        let taken: Vec<u64> = mgr.take_all().iter().map(|t| t.id).collect();
+        assert_eq!(taken, ids);
+        assert!(mgr.is_empty());
     }
 
     #[test]

@@ -56,6 +56,7 @@ pub mod keycode {
     pub const ANSI_F: u16 = 0x03;
     pub const ANSI_U: u16 = 0x20;
     pub const ANSI_N: u16 = 0x2D;
+    pub const ANSI_M: u16 = 0x2E;
     pub const ANSI_O: u16 = 0x1F;
     pub const ANSI_Y: u16 = 0x10;
     pub const ANSI_R: u16 = 0x0F;
@@ -71,6 +72,7 @@ pub fn char_to_keycode(s: &str) -> Option<u16> {
         "j" => Some(keycode::ANSI_J),
         "k" => Some(keycode::ANSI_K),
         "l" => Some(keycode::ANSI_L),
+        "m" => Some(keycode::ANSI_M),
         "n" => Some(keycode::ANSI_N),
         "o" => Some(keycode::ANSI_O),
         "p" => Some(keycode::ANSI_P),
@@ -123,6 +125,7 @@ pub fn physical_keycode_to_app_keycode(key: KeyCode) -> Option<u16> {
         KeyCode::KeyJ => Some(keycode::ANSI_J),
         KeyCode::KeyK => Some(keycode::ANSI_K),
         KeyCode::KeyL => Some(keycode::ANSI_L),
+        KeyCode::KeyM => Some(keycode::ANSI_M),
         KeyCode::KeyN => Some(keycode::ANSI_N),
         KeyCode::KeyO => Some(keycode::ANSI_O),
         KeyCode::KeyP => Some(keycode::ANSI_P),

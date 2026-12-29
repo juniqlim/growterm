@@ -37,7 +37,10 @@ A terminal app that grows — GPU-accelerated terminal emulator written in Rust 
 | Cmd+T | New tab |
 | Cmd+W | Close tab |
 | Cmd+1–9 | Switch to tab by number |
+| Cmd+Option+1–9 | Switch to window by number (shown in the title when there are several) |
 | Cmd+Shift+[ / ] | Previous / next tab |
+| Cmd+Shift+D | Split tabs into windows: 2 side by side, 3–4 in quarters (tabs past the 4th stay with the 1st) |
+| Cmd+Shift+M | Gather every window's tabs into this one, back at its size before the split |
 | Cmd+C | Copy |
 | Cmd+V | Paste |
 | Cmd+A | Copy input line to clipboard |
@@ -66,6 +69,7 @@ dock icon's right-click menu.
 | Ctrl+Shift+N | New window |
 | Ctrl+Shift+T | New tab |
 | Ctrl+Shift+W | Close tab |
+| Ctrl+Shift+M | Gather every window's tabs into this one |
 | Ctrl+Shift+F | Search |
 | Alt+1–9 | Switch to tab by number |
 | Alt+[ / Alt+] | Previous / next tab |

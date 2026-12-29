@@ -1,12 +1,15 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+use growterm_types::Tile;
 
 use crate::dispatch::dispatch_async_main;
 
@@ -24,9 +27,24 @@ use raw_window_handle::{
 use crate::event::AppEvent;
 use crate::view::TerminalView;
 
+/// 칸에 놓인 창이 원래 자리로 돌아가기 위한 기록.
+#[derive(Clone, Copy)]
+struct Placement {
+    tiled: NSRect,
+    before: NSRect,
+}
+
+impl Placement {
+    /// 되돌아갈 자리. 놓인 뒤 사용자가 옮기거나 크기를 바꿨으면 없다.
+    fn before_if_untouched(&self, now: NSRect) -> Option<NSRect> {
+        (now == self.tiled).then_some(self.before)
+    }
+}
+
 pub struct MacWindow {
     ns_window: Retained<NSWindow>,
     view: Retained<TerminalView>,
+    placement: Arc<Mutex<Option<Placement>>>,
 }
 
 impl MacWindow {
@@ -61,7 +79,7 @@ impl MacWindow {
             ns_window.center();
         }
 
-        Self { ns_window, view }
+        Self { ns_window, view, placement: Arc::default() }
     }
 
     /// The menu bar already carries the toggles here, so nothing watches the
@@ -195,6 +213,52 @@ impl MacWindow {
         self.ns_window.setFrameOrigin(NSPoint::new(x, flipped_y));
     }
 
+    /// 전체 화면인 창은 옮길 수 없다.
+    pub fn can_tile(&self) -> bool {
+        !self.ns_window.styleMask().contains(NSWindowStyleMask::FullScreen)
+    }
+
+    /// 지금 있는 모니터의 `tile` 칸을 채운다.
+    pub fn tile(&self, tile: Tile) {
+        let win = self.ns_window.clone();
+        let placement = self.placement.clone();
+        dispatch_async_main(move || {
+            let mut placement = placement.lock().unwrap();
+            // 이미 칸에 놓인 창을 또 나누면 처음 자리를 기억한다.
+            let now = win.frame();
+            let before = placement.and_then(|p| p.before_if_untouched(now)).unwrap_or(now);
+            place_in_tile(&win, &win, tile);
+            *placement = Some(Placement { tiled: win.frame(), before });
+        });
+    }
+
+    /// `other`가 있는 모니터의 `tile` 칸을 채운다. 돌아갈 자리는 `other`와 같다.
+    /// 메인 스레드에서 불러야 한다.
+    pub fn tile_on_screen_of(&self, other: &MacWindow, tile: Tile) {
+        place_in_tile(&self.ns_window, &other.ns_window, tile);
+        let before = other.placement.lock().unwrap().map(|p| p.before);
+        *self.placement.lock().unwrap() =
+            before.map(|before| Placement { tiled: self.ns_window.frame(), before });
+    }
+
+    /// 칸에 놓이기 전 자리와 크기로 돌아간다. 놓인 뒤 사용자가 움직였으면 그대로 둔다.
+    pub fn untile(&self) {
+        let win = self.ns_window.clone();
+        let placement = self.placement.clone();
+        dispatch_async_main(move || {
+            let placement = placement.lock().unwrap().take();
+            if let Some(before) = placement.and_then(|p| p.before_if_untouched(win.frame())) {
+                win.setFrame_display(before, true);
+            }
+        });
+    }
+
+    /// 이 창의 앱 스레드에 이벤트를 보낸다.
+    pub fn send(&self, event: AppEvent) {
+        let view = self.view.clone();
+        dispatch_async_main(move || view.send_event(event));
+    }
+
     pub fn show(&self) {
         self.ns_window.makeKeyAndOrderFront(None);
     }
@@ -231,6 +295,24 @@ impl MacWindow {
             });
         }
     }
+}
+
+fn place_in_tile(window: &NSWindow, on_screen_of: &NSWindow, tile: Tile) {
+    if let Some(screen) = on_screen_of.screen() {
+        window.setFrame_display(tile_rect(screen.visibleFrame(), tile), true);
+    }
+}
+
+/// `area`에서 `tile`이 차지하는 영역. AppKit은 y가 위로 커지므로 줄을 뒤집는다.
+/// 경계를 정수로 맞춰 이웃한 칸이 틈 없이 맞닿는다.
+fn tile_rect(area: NSRect, tile: Tile) -> NSRect {
+    let edge = |start: f64, len: f64, i: u8, n: u8| start + (len * f64::from(i) / f64::from(n)).round();
+    let (x, w) = (area.origin.x, area.size.width);
+    let (y, h) = (area.origin.y, area.size.height);
+    let from_bottom = tile.rows - 1 - tile.row;
+    let (left, right) = (edge(x, w, tile.col, tile.cols), edge(x, w, tile.col + 1, tile.cols));
+    let (bottom, top) = (edge(y, h, from_bottom, tile.rows), edge(y, h, from_bottom + 1, tile.rows));
+    NSRect::new(NSPoint::new(left, bottom), NSSize::new(right - left, top - bottom))
 }
 
 /// 항목은 순번이 아니라 동작으로 찾는다. 메뉴에 항목이 끼어들어도 어긋나지 않는다.
@@ -287,5 +369,44 @@ impl HasDisplayHandle for MacWindow {
         Ok(unsafe {
             raw_window_handle::DisplayHandle::borrow_raw(RawDisplayHandle::AppKit(handle))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn tiles_count_rows_from_the_top() {
+        // 메뉴바와 Dock을 뺀 영역. AppKit은 아래가 원점이다.
+        let area = rect(100.0, 50.0, 1000.0, 600.0);
+        let tile = |col, row, rows| tile_rect(area, Tile { col, row, cols: 2, rows });
+        assert_eq!(tile(0, 0, 2), rect(100.0, 350.0, 500.0, 300.0));
+        assert_eq!(tile(1, 0, 2), rect(600.0, 350.0, 500.0, 300.0));
+        assert_eq!(tile(0, 1, 2), rect(100.0, 50.0, 500.0, 300.0));
+        assert_eq!(tile(1, 0, 1), rect(600.0, 50.0, 500.0, 600.0));
+    }
+
+    #[test]
+    fn a_tiled_window_goes_back_unless_the_user_moved_it() {
+        let (before, tiled) = (rect(10.0, 10.0, 800.0, 600.0), rect(0.0, 0.0, 500.0, 300.0));
+        let placement = Placement { tiled, before };
+        assert_eq!(placement.before_if_untouched(tiled), Some(before));
+        assert_eq!(placement.before_if_untouched(rect(5.0, 0.0, 500.0, 300.0)), None);
+    }
+
+    #[test]
+    fn odd_sizes_leave_no_gap_or_overlap() {
+        let area = rect(0.0, 0.0, 1511.0, 945.0);
+        let left = tile_rect(area, Tile { col: 0, row: 0, cols: 2, rows: 2 });
+        let right = tile_rect(area, Tile { col: 1, row: 1, cols: 2, rows: 2 });
+        assert_eq!(left.origin.x + left.size.width, right.origin.x);
+        assert_eq!(right.origin.y + right.size.height, left.origin.y);
+        assert_eq!(right.origin.x + right.size.width, 1511.0);
+        assert_eq!(left.origin.y + left.size.height, 945.0);
     }
 }
