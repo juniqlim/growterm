@@ -10,6 +10,7 @@ mod response_timer;
 mod selection;
 mod tab;
 mod url;
+mod window_registry;
 mod zoom;
 
 /// The desktop's menu runs a command and leaves — `growterm --toggle pomodoro`,

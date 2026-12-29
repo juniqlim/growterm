@@ -198,6 +198,15 @@ impl MacWindow {
         self.ns_window.makeKeyAndOrderFront(None);
     }
 
+    /// 이 창으로 키보드 포커스를 옮긴다.
+    /// 창 전환 단축키는 앱 스레드에서 오므로 AppKit 호출을 메인 스레드로 넘긴다.
+    pub fn focus(&self) {
+        let win = self.ns_window.clone();
+        dispatch_async_main(move || {
+            win.makeKeyAndOrderFront(None);
+        });
+    }
+
     /// 이 창만 닫는다. 마지막 창이면 AppKit이
     /// `applicationShouldTerminateAfterLastWindowClosed`에 따라 앱을 종료한다.
     /// Retained를 clone해 디스패치 실행 시점까지 NSWindow 생존을 보장한다.

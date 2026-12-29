@@ -111,6 +111,10 @@ impl MacWindow {
         self.window.set_visible(true);
     }
 
+    pub fn focus(&self) {
+        self.window.focus_window();
+    }
+
     /// Close this window only. The app ends with its last window.
     pub fn close(&self) {
         post(UserEvent::CloseWindow(self.window.id()));

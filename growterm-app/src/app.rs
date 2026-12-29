@@ -237,10 +237,14 @@ pub fn launch_window(
     let font_path = resolve_font_path(&config.font_family);
     let font_size = config.font_size;
     let drawer = GpuDrawer::new(window.clone(), width, height, font_size, font_path.as_deref());
+    let window_id = crate::window_registry::windows().register(window.clone());
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(window.clone(), rx, drawer, config, initial_tab);
+            run(window.clone(), rx, drawer, config, initial_tab, window_id);
         }));
+        // 정상 종료든 패닉이든 이 창은 사라진다 — 목록에 남기면 죽은 창으로
+        // 포커스를 옮기거나 탭을 보내게 된다.
+        crate::window_registry::windows().unregister(window_id);
         if let Err(e) = result {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
                 s.to_string()
@@ -295,7 +299,14 @@ fn resolve_font_path(family: &str) -> Option<String> {
     None
 }
 
-pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: GpuDrawer, mut config: crate::config::Config, initial_tab: Option<Tab>) {
+pub fn run(
+    window: Arc<MacWindow>,
+    rx: mpsc::Receiver<AppEvent>,
+    mut drawer: GpuDrawer,
+    mut config: crate::config::Config,
+    initial_tab: Option<Tab>,
+    window_id: crate::window_registry::WindowId,
+) {
     let (cell_w, cell_h) = drawer.cell_size();
     let mut font_size = config.font_size;
     let (width, height) = window.inner_size();
@@ -602,6 +613,20 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                             }
                         }
                         do_render!();
+                        continue;
+                    }
+
+                    // Cmd+` / Cmd+Shift+`: 다음/이전 창으로 포커스 이동
+                    if keycode == kc::ANSI_GRAVE {
+                        let windows = crate::window_registry::windows();
+                        let target = if modifiers.contains(Modifiers::SHIFT) {
+                            windows.prev_before(window_id)
+                        } else {
+                            windows.next_after(window_id)
+                        };
+                        if let Some(target) = target.and_then(|id| windows.get(id)) {
+                            target.focus();
+                        }
                         continue;
                     }
 
