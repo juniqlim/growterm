@@ -1,8 +1,19 @@
-use growterm_pty::PtyReader;
+use growterm_pty::{PtyReader, PtyWriter};
 use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "../src/test_shell.rs"]
+mod test_shell;
+
+fn spawn_shell() -> (PtyReader, PtyWriter) {
+    test_shell::use_clean_shell();
+    growterm_pty::spawn(24, 80).expect("failed to spawn")
+}
+
+// The terminal echoes what is typed, so each command below is written such that
+// the text looked for only appears once the shell has run it.
 
 /// Helper: spawn a reader thread, collect output until `target` appears or timeout.
 fn read_until(reader: PtyReader, target: &str, timeout: Duration) -> String {
@@ -46,9 +57,9 @@ fn read_until(reader: PtyReader, target: &str, timeout: Duration) -> String {
 
 #[test]
 fn spawn_and_echo() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
-    writer.write_all(b"echo hello\n").expect("write failed");
+    writer.write_all(b"echo hel''lo\n").expect("write failed");
 
     let output = read_until(reader, "hello", Duration::from_secs(3));
     assert!(
@@ -58,17 +69,30 @@ fn spawn_and_echo() {
 }
 
 #[test]
+fn test_shell_ignores_the_users_startup_files() {
+    let (reader, mut writer) = spawn_shell();
+    writer
+        .write_all(b"echo \"zdotdir=[$ZDOTDIR]\"\n")
+        .expect("write failed");
+
+    // Long paths wrap in the echoed command but not in the program's output.
+    let expected = format!("zdotdir=[{}]", test_shell::clean_zdotdir().display());
+    let output = read_until(reader, &expected, Duration::from_secs(3));
+    assert!(output.contains(&expected), "expected {expected}, got: {output}");
+}
+
+#[test]
 fn resize() {
-    let (_reader, writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (_reader, writer) = spawn_shell();
     writer.resize(40, 120).expect("resize failed");
 }
 
 #[test]
 fn write_and_read_unicode() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
     writer
-        .write_all("echo 한글\n".as_bytes())
+        .write_all("echo 한''글\n".as_bytes())
         .expect("write failed");
 
     let output = read_until(reader, "한글", Duration::from_secs(3));
@@ -80,7 +104,7 @@ fn write_and_read_unicode() {
 
 #[test]
 fn term_env_is_set() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
     writer
         .write_all(b"printf 'TERMVAL=%s\\n' \"$TERM\"\n")
@@ -95,24 +119,23 @@ fn term_env_is_set() {
 
 #[test]
 fn lang_env_is_set() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
-    // MARKER로 출력 구간을 식별하여 echo 명령 자체와 구분
     writer
-        .write_all(b"printf 'LANGVAL=%s\\n' \"${LANG:-NONE}\"\n")
+        .write_all(b"printf 'LANG%s\\n' \"VAL=[${LANG:-NONE}]\"\n")
         .expect("write failed");
 
-    let output = read_until(reader, "LANGVAL=", Duration::from_secs(3));
+    let output = read_until(reader, "LANGVAL=[", Duration::from_secs(3));
     // LANGVAL= 이후 실제 값을 확인
     assert!(
-        output.contains("LANGVAL=") && !output.contains("LANGVAL=NONE"),
+        output.contains("LANGVAL=[") && !output.contains("LANGVAL=[NONE]"),
         "LANG should not be empty (한글 깨짐 원인), got: {output}"
     );
 }
 
 #[test]
 fn hangul_echo_roundtrip() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
     // printf로 한글 UTF-8 바이트를 직접 출력하여 쉘의 echo 처리에 의존하지 않음
     writer
@@ -129,21 +152,22 @@ fn hangul_echo_roundtrip() {
 
 #[test]
 fn cwd_is_home() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
-    writer.write_all(b"pwd\n").expect("write failed");
+    writer.write_all(b"echo \"cwd=[$PWD]\"\n").expect("write failed");
 
     let home = std::env::var("HOME").expect("HOME not set");
-    let output = read_until(reader, &home, Duration::from_secs(3));
+    let expected = format!("cwd=[{home}]");
+    let output = read_until(reader, &expected, Duration::from_secs(3));
     assert!(
-        output.contains(&home),
+        output.contains(&expected),
         "expected cwd to be {home}, got: {output}"
     );
 }
 
 #[test]
 fn exit_shell() {
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn");
+    let (reader, mut writer) = spawn_shell();
 
     writer.write_all(b"exit\n\x04").expect("write failed");
     writer.flush().expect("flush failed");

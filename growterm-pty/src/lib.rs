@@ -239,8 +239,16 @@ fn build_shell_command(shell: &str) -> CommandBuilder {
 }
 
 #[cfg(test)]
+mod test_shell;
+
+#[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+
+    fn spawn_shell() -> (super::PtyReader, super::PtyWriter) {
+        super::test_shell::use_clean_shell();
+        super::spawn(24, 80).unwrap()
+    }
 
     fn child_of(pid: u32) -> Option<u32> {
         let out = std::process::Command::new("pgrep")
@@ -284,7 +292,7 @@ mod tests {
     fn dropping_the_writer_takes_the_running_job_with_it() {
         use std::io::{Read, Write};
 
-        let (mut reader, mut writer) = super::spawn(24, 80).unwrap();
+        let (mut reader, mut writer) = spawn_shell();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
@@ -311,7 +319,7 @@ mod tests {
     fn dropping_the_writer_hangs_up_the_shell() {
         use std::io::Read;
 
-        let (mut reader, writer) = super::spawn(24, 80).unwrap();
+        let (mut reader, writer) = spawn_shell();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -331,7 +339,7 @@ mod tests {
 
     #[test]
     fn child_cwd_returns_cwd_of_spawned_shell() {
-        let (_reader, writer) = super::spawn(24, 80).unwrap();
+        let (_reader, writer) = spawn_shell();
         let pid = writer.child_pid().expect("should have child PID");
         // The spawned shell starts in HOME
         let cwd = super::child_cwd(pid);

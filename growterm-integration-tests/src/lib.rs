@@ -2,6 +2,9 @@ use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[path = "../../growterm-pty/src/test_shell.rs"]
+pub mod test_shell;
+
 /// This package is excluded from the workspace, so cargo has to be pointed at
 /// the workspace manifest: selecting growterm-app from here makes cargo panic,
 /// and this package's own target directory is not where the binary lands.
@@ -29,9 +32,11 @@ pub fn build_binary() -> String {
     format!("{target_dir}/debug/growterm")
 }
 
-fn spawn_command(bin: &str) -> Command {
+/// The app with none of the test inputs set, running a clean shell.
+pub fn spawn_command(bin: &str) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env("GROWTERM_DISABLE_APP_RELAUNCH", "1")
+        .env("ZDOTDIR", test_shell::clean_zdotdir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -84,6 +89,30 @@ pub fn wait_for_dump(
         }
     }
     None
+}
+
+/// Poll dumps until one satisfies `predicate`; returns the last one seen.
+/// The app writes a dump only when the file is missing, so each unsatisfying
+/// one is removed to ask for the next.
+pub fn wait_for_dump_matching(
+    dump_path: &std::path::Path,
+    timeout: Duration,
+    child: &mut std::process::Child,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let Some(content) = wait_for_dump(dump_path, remaining, Some(&mut *child)) else {
+            return last;
+        };
+        if predicate(&content) {
+            return Some(content);
+        }
+        let _ = std::fs::remove_file(dump_path);
+        last = Some(content);
+    }
 }
 
 /// Kill child process and remove dump file.
@@ -180,23 +209,6 @@ pub fn spawn_with_dump_and_input(
         .env("GROWTERM_TEST_INPUT", test_input)
         .spawn()
         .expect("failed to launch growterm")
-}
-
-/// Spawn growterm with no extra test envs.
-pub fn spawn_app(bin: &str) -> std::process::Child {
-    spawn_command(bin)
-        .spawn()
-        .expect("failed to launch growterm")
-}
-
-/// Check if the `claude` CLI is installed and available in PATH.
-pub fn has_claude_cli() -> bool {
-    Command::new("sh")
-        .arg("-lc")
-        .arg("command -v claude >/dev/null 2>&1")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Check if a Korean input source is currently selected on macOS.

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use growterm_integration_tests::{
     build_binary, cleanup, parse_dump, spawn_with_dump, spawn_with_dump_and_input, wait_for_dump,
+    wait_for_dump_matching,
 };
 
 #[test]
@@ -47,29 +48,9 @@ fn shell_prompt_with_home_directory_and_cursor_ready() {
     );
 }
 
-#[test]
-#[ignore = "launches the app; run with `cargo test -- --ignored`"]
-fn echo_command_output_appears_in_app() {
-    let bin = build_binary();
-    let dump_path = std::env::temp_dir().join(format!(
-        "growterm_grid_dump_echo_{}.txt",
-        std::process::id()
-    ));
-
-    let mut child = spawn_with_dump_and_input(&bin, &dump_path, "echo HELLO_GROWTERM\n");
-
-    let dump_content = wait_for_dump(&dump_path, Duration::from_secs(10), Some(&mut child));
-
-    cleanup(&mut child, &dump_path);
-
-    let content = dump_content.expect("grid dump file was not created within timeout");
-    let (_, _, rows) = parse_dump(&content);
-
-    let all_text: String = rows.join("\n");
-    assert!(
-        all_text.contains("HELLO_GROWTERM"),
-        "expected 'HELLO_GROWTERM' in grid after echo command, got:\n{all_text}"
-    );
+/// 한글은 그리드에서 2칸을 차지하므로 공백을 빼고 비교한다.
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| *c != ' ' && *c != '\0').collect()
 }
 
 #[test]
@@ -81,9 +62,18 @@ fn echo_korean_output_appears_in_app() {
         std::process::id()
     ));
 
-    let mut child = spawn_with_dump_and_input(&bin, &dump_path, "echo 안녕하세요\n");
+    let mut child = spawn_with_dump_and_input(
+        &bin,
+        &dump_path,
+        // 입력한 명령줄이 아니라 실행 결과만 일치하도록 나눠 쓴다.
+        // sleep은 명령줄 덤프를 지운 뒤에 결과가 그려지게 한다.
+        "sleep 1; echo 안녕''하세요\n",
+    );
 
-    let dump_content = wait_for_dump(&dump_path, Duration::from_secs(10), Some(&mut child));
+    let dump_content =
+        wait_for_dump_matching(&dump_path, Duration::from_secs(10), &mut child, |dump| {
+            compact(dump).contains("안녕하세요")
+        });
 
     cleanup(&mut child, &dump_path);
 
@@ -91,11 +81,8 @@ fn echo_korean_output_appears_in_app() {
     let (_, _, rows) = parse_dump(&content);
 
     let all_text: String = rows.join("\n");
-    // Wide characters(한글)는 그리드에서 2칸을 차지하므로
-    // 공백 제거 후 비교
-    let compact: String = all_text.chars().filter(|c| *c != ' ' && *c != '\0').collect();
     assert!(
-        compact.contains("안녕하세요"),
+        compact(&all_text).contains("안녕하세요"),
         "expected '안녕하세요' in grid after echo command, got:\n{all_text}"
     );
 }

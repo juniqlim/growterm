@@ -1,7 +1,8 @@
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use growterm_integration_tests::{build_binary, cleanup, parse_dump_rows, wait_for_dump};
+use growterm_integration_tests::{
+    build_binary, cleanup, parse_dump_rows, spawn_command, wait_for_dump,
+};
 
 #[test]
 #[ignore = "launches the app; run with `cargo test -- --ignored`"]
@@ -13,13 +14,9 @@ fn dropped_file_path_is_inserted_into_prompt() {
     ));
 
     let dropped_path = "/tmp/my image.png";
-    let mut child = Command::new(&bin)
-        .env("GROWTERM_DISABLE_APP_RELAUNCH", "1")
+    let mut child = spawn_command(&bin)
         .env("GROWTERM_GRID_DUMP", &dump_path)
         .env("GROWTERM_TEST_DROPPED_PATH", dropped_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .expect("failed to launch growterm");
 

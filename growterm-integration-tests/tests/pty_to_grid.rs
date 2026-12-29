@@ -4,7 +4,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use growterm_grid::Grid;
+use growterm_integration_tests::test_shell;
 use growterm_vt_parser::VtParser;
+
+fn spawn_shell() -> (growterm_pty::PtyReader, growterm_pty::PtyWriter) {
+    test_shell::use_clean_shell();
+    growterm_pty::spawn(24, 80).expect("failed to spawn PTY")
+}
 
 /// Read PTY output, parse VT sequences, apply to grid until `predicate` returns true or timeout.
 fn pty_grid_wait(
@@ -75,7 +81,7 @@ fn has_any_content(grid: &Grid) -> bool {
 
 #[test]
 fn shell_prompt_appears_on_startup() {
-    let (reader, _writer) = growterm_pty::spawn(24, 80).expect("failed to spawn PTY");
+    let (reader, _writer) = spawn_shell();
 
     let grid = pty_grid_wait(reader, 80, 24, Duration::from_secs(5), has_any_content);
 
@@ -89,7 +95,7 @@ fn shell_prompt_appears_on_startup() {
 
 #[test]
 fn cursor_is_after_prompt() {
-    let (reader, _writer) = growterm_pty::spawn(24, 80).expect("failed to spawn PTY");
+    let (reader, _writer) = spawn_shell();
 
     let grid = pty_grid_wait(reader, 80, 24, Duration::from_secs(5), |g| {
         let (_, col) = g.cursor_pos();
@@ -107,7 +113,7 @@ fn cursor_is_after_prompt() {
 fn echo_command_output_appears_in_grid() {
     use std::io::Write;
 
-    let (reader, mut writer) = growterm_pty::spawn(24, 80).expect("failed to spawn PTY");
+    let (reader, mut writer) = spawn_shell();
 
     // Wait for prompt first
     let (tx, rx) = mpsc::channel();
@@ -154,7 +160,8 @@ fn echo_command_output_appears_in_grid() {
 
     // Phase 2: type command and check output
     writer
-        .write_all(b"echo GROWTERM_TEST_OK\n")
+        // Split so the typed command itself does not match.
+        .write_all(b"echo GROWTERM_TEST''_OK\n")
         .expect("write failed");
 
     let mut found = false;
