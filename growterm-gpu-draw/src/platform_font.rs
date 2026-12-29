@@ -53,6 +53,11 @@ pub fn candidates(c: char, size: f32) -> Vec<PathBuf> {
             continue;
         };
         let candidate = ct_font::new_from_descriptor(&descriptor, size as f64);
+        // 컬러 폰트에는 fontdue가 그릴 윤곽선이 없다. `color_glyph`가 맡는다.
+        const COLOR_GLYPHS: u32 = 1 << 13; // kCTFontTraitColorGlyphs
+        if candidate.symbolic_traits() & COLOR_GLYPHS != 0 {
+            continue;
+        }
 
         let found = unsafe {
             extern "C" {

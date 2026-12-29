@@ -1,4 +1,5 @@
 mod atlas;
+mod color_glyph;
 mod platform_font;
 mod renderer;
 

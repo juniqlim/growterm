@@ -3,7 +3,7 @@ use wgpu::util::DeviceExt;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::atlas::{GlyphAtlas, LazyFonts};
+use crate::atlas::{GlyphAtlas, LazyFonts, RasterizedGlyph};
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -18,6 +18,8 @@ struct GlyphVertex {
     position: [f32; 2],
     tex_coords: [f32; 2],
     color: [f32; 3],
+    /// 1이면 컬러 텍스처의 색을 그대로 쓰고, 0이면 농도에 `color`를 입힌다.
+    is_color: f32,
 }
 
 #[repr(C)]
@@ -38,14 +40,11 @@ pub struct GpuDrawer {
     glyph_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
-    glyph_texture: wgpu::Texture,
+    glyph_texture: GlyphTexture,
+    color_texture: GlyphTexture,
     glyph_texture_bind_group: wgpu::BindGroup,
-    glyph_texture_size: u32,
     atlas: GlyphAtlas,
     tab_atlas: GlyphAtlas,
-    atlas_cursor_x: u32,
-    atlas_cursor_y: u32,
-    atlas_row_height: u32,
     glyph_regions: std::collections::HashMap<(char, bool), GlyphRegion>,
     tab_glyph_regions: std::collections::HashMap<char, GlyphRegion>,
     surface_dirty: bool,
@@ -71,9 +70,110 @@ struct GlyphRegion {
     height: u32,
     offset_x: f32,
     offset_y: f32,
+    color: bool,
+}
+
+impl GlyphRegion {
+    const EMPTY: Self = Self {
+        u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0,
+        width: 0, height: 0, offset_x: 0.0, offset_y: 0.0,
+        color: false,
+    };
+
+    /// 셀 왼쪽 위가 (`cell_x`, `cell_y`)일 때 그림을 놓을 자리.
+    fn origin(&self, cell_x: f32, cell_y: f32, baseline_y: f32) -> (f32, f32) {
+        if self.color {
+            // 셀 크기에 맞춰 그린 그림이라 픽셀에 맞추기만 하면 된다.
+            (cell_x.round(), cell_y.round())
+        } else {
+            (cell_x + self.offset_x, baseline_y - self.offset_y - self.height as f32)
+        }
+    }
 }
 
 const GLYPH_TEXTURE_SIZE: u32 = 1024;
+
+/// 글리프를 왼쪽 위부터 줄지어 채우는 텍스처.
+struct GlyphTexture {
+    texture: wgpu::Texture,
+    shelf: Shelf,
+}
+
+impl GlyphTexture {
+    fn new(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: GLYPH_TEXTURE_SIZE,
+                height: GLYPH_TEXTURE_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        Self { texture, shelf: Shelf::default() }
+    }
+
+    /// 글리프를 올린다. 두 번째 값이 true면 꽉 차서 처음부터 다시 채웠다는 뜻이고,
+    /// 이 텍스처에 있던 이전 영역은 모두 무효다.
+    fn upload(&mut self, queue: &wgpu::Queue, glyph: &RasterizedGlyph) -> (GlyphRegion, bool) {
+        let (w, h) = (glyph.width, glyph.height);
+        let (x, y, restarted) = self.shelf.place(w, h);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &glyph.bitmap,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * if glyph.color { 4 } else { 1 }),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let ts = GLYPH_TEXTURE_SIZE as f32;
+        let region = GlyphRegion {
+            u0: x as f32 / ts, v0: y as f32 / ts,
+            u1: (x + w) as f32 / ts, v1: (y + h) as f32 / ts,
+            width: w, height: h,
+            offset_x: glyph.offset_x, offset_y: glyph.offset_y,
+            color: glyph.color,
+        };
+        (region, restarted)
+    }
+}
+
+#[derive(Default)]
+struct Shelf {
+    x: u32,
+    y: u32,
+    row_height: u32,
+}
+
+impl Shelf {
+    fn place(&mut self, w: u32, h: u32) -> (u32, u32, bool) {
+        if self.x + w > GLYPH_TEXTURE_SIZE {
+            self.x = 0;
+            self.y += self.row_height;
+            self.row_height = 0;
+        }
+        let restarted = self.y + h > GLYPH_TEXTURE_SIZE;
+        if restarted {
+            *self = Self::default();
+        }
+        let at = (self.x, self.y);
+        self.x += w;
+        self.row_height = self.row_height.max(h);
+        (at.0, at.1, restarted)
+    }
+}
 
 fn preferred_surface_alpha_mode(
     available: &[wgpu::CompositeAlphaMode],
@@ -98,12 +198,13 @@ fn push_glyph_quad(
 ) {
     let gw = region.width as f32;
     let gh = region.height as f32;
-    verts.push(GlyphVertex { position: [gx, gy], tex_coords: [region.u0, region.v0], color });
-    verts.push(GlyphVertex { position: [gx + gw, gy], tex_coords: [region.u1, region.v0], color });
-    verts.push(GlyphVertex { position: [gx, gy + gh], tex_coords: [region.u0, region.v1], color });
-    verts.push(GlyphVertex { position: [gx + gw, gy], tex_coords: [region.u1, region.v0], color });
-    verts.push(GlyphVertex { position: [gx + gw, gy + gh], tex_coords: [region.u1, region.v1], color });
-    verts.push(GlyphVertex { position: [gx, gy + gh], tex_coords: [region.u0, region.v1], color });
+    let is_color = if region.color { 1.0 } else { 0.0 };
+    verts.push(GlyphVertex { position: [gx, gy], tex_coords: [region.u0, region.v0], color, is_color });
+    verts.push(GlyphVertex { position: [gx + gw, gy], tex_coords: [region.u1, region.v0], color, is_color });
+    verts.push(GlyphVertex { position: [gx, gy + gh], tex_coords: [region.u0, region.v1], color, is_color });
+    verts.push(GlyphVertex { position: [gx + gw, gy], tex_coords: [region.u1, region.v0], color, is_color });
+    verts.push(GlyphVertex { position: [gx + gw, gy + gh], tex_coords: [region.u1, region.v1], color, is_color });
+    verts.push(GlyphVertex { position: [gx, gy + gh], tex_coords: [region.u0, region.v1], color, is_color });
 }
 
 // 물리 픽셀 크기다. Retina(2x)에서 24px은 12pt로 보인다.
@@ -224,22 +325,10 @@ impl GpuDrawer {
         });
 
         // Glyph texture + bind group
-        let glyph_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("glyph_atlas"),
-            size: wgpu::Extent3d {
-                width: GLYPH_TEXTURE_SIZE,
-                height: GLYPH_TEXTURE_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        let glyph_texture_view = glyph_texture.create_view(&Default::default());
+        let glyph_texture = GlyphTexture::new(&device, "glyph_atlas", wgpu::TextureFormat::R8Unorm);
+        let color_texture = GlyphTexture::new(&device, "color_glyph_atlas", wgpu::TextureFormat::Rgba8Unorm);
+        let glyph_texture_view = glyph_texture.texture.create_view(&Default::default());
+        let color_texture_view = color_texture.texture.create_view(&Default::default());
         let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
@@ -266,6 +355,16 @@ impl GpuDrawer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -280,6 +379,10 @@ impl GpuDrawer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&glyph_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&color_texture_view),
                 },
             ],
         });
@@ -391,7 +494,7 @@ impl GpuDrawer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GlyphVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x3, 3 => Float32],
                 }],
                 compilation_options: Default::default(),
             },
@@ -437,13 +540,10 @@ impl GpuDrawer {
             uniform_buffer,
             uniform_bind_group,
             glyph_texture,
+            color_texture,
             glyph_texture_bind_group,
-            glyph_texture_size: GLYPH_TEXTURE_SIZE,
             atlas,
             tab_atlas,
-            atlas_cursor_x: 0,
-            atlas_cursor_y: 0,
-            atlas_row_height: 0,
             glyph_regions: std::collections::HashMap::new(),
             tab_glyph_regions: std::collections::HashMap::new(),
             surface_dirty: false,
@@ -514,22 +614,21 @@ impl GpuDrawer {
         }
     }
 
-    pub fn set_font_size(&mut self, size: f32) {
-        self.atlas.set_size(size);
+    fn forget_glyphs(&mut self) {
         self.glyph_regions.clear();
         self.tab_glyph_regions.clear();
-        self.atlas_cursor_x = 0;
-        self.atlas_cursor_y = 0;
-        self.atlas_row_height = 0;
+        self.glyph_texture.shelf = Shelf::default();
+        self.color_texture.shelf = Shelf::default();
+    }
+
+    pub fn set_font_size(&mut self, size: f32) {
+        self.atlas.set_size(size);
+        self.forget_glyphs();
     }
 
     pub fn set_font(&mut self, font_path: Option<&str>, size: f32) {
         self.atlas.set_font(font_path, size);
-        self.glyph_regions.clear();
-        self.tab_glyph_regions.clear();
-        self.atlas_cursor_x = 0;
-        self.atlas_cursor_y = 0;
-        self.atlas_row_height = 0;
+        self.forget_glyphs();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -828,8 +927,7 @@ impl GpuDrawer {
 
             // Position glyph within cell
             let baseline_y = cell_y + cell_h * 0.8; // approximate baseline
-            let gx = cell_x + region.offset_x;
-            let gy = baseline_y - region.offset_y - region.height as f32;
+            let (gx, gy) = region.origin(cell_x, cell_y, baseline_y);
 
             let color = rgb_to_f32(cmd.fg);
 
@@ -893,9 +991,8 @@ impl GpuDrawer {
                     }
                     let region = self.ensure_tab_glyph_in_atlas(ch);
                     if region.width > 0 && region.height > 0 {
-                        let baseline_y = tab_y + (bar_h - tab_ch) / 2.0 + tab_ascent;
-                        let gx = cx + region.offset_x;
-                        let gy = baseline_y - region.offset_y - region.height as f32;
+                        let text_y = tab_y + (bar_h - tab_ch) / 2.0;
+                        let (gx, gy) = region.origin(cx, text_y, text_y + tab_ascent);
                         let color: [f32; 3] = if i == tab_info.active_index {
                             [1.0, 1.0, 1.0]
                         } else {
@@ -1102,42 +1199,8 @@ impl GpuDrawer {
                         }
                         let region = self.ensure_tab_glyph_in_atlas(ch);
                         if region.width > 0 && region.height > 0 {
-                            let baseline_y = line_y + tab_ascent;
-                            let gx = cx + region.offset_x;
-                            let gy = baseline_y - region.offset_y - region.height as f32;
-                            let gw = region.width as f32;
-                            let gh = region.height as f32;
-                            let color: [f32; 3] = [1.0, 1.0, 1.0];
-                            coaching_verts.push(GlyphVertex {
-                                position: [gx, gy],
-                                tex_coords: [region.u0, region.v0],
-                                color,
-                            });
-                            coaching_verts.push(GlyphVertex {
-                                position: [gx + gw, gy],
-                                tex_coords: [region.u1, region.v0],
-                                color,
-                            });
-                            coaching_verts.push(GlyphVertex {
-                                position: [gx, gy + gh],
-                                tex_coords: [region.u0, region.v1],
-                                color,
-                            });
-                            coaching_verts.push(GlyphVertex {
-                                position: [gx + gw, gy],
-                                tex_coords: [region.u1, region.v0],
-                                color,
-                            });
-                            coaching_verts.push(GlyphVertex {
-                                position: [gx + gw, gy + gh],
-                                tex_coords: [region.u1, region.v1],
-                                color,
-                            });
-                            coaching_verts.push(GlyphVertex {
-                                position: [gx, gy + gh],
-                                tex_coords: [region.u0, region.v1],
-                                color,
-                            });
+                            let (gx, gy) = region.origin(cx, line_y, line_y + tab_ascent);
+                            push_glyph_quad(&mut coaching_verts, &region, gx, gy, [1.0, 1.0, 1.0]);
                         }
                         cx += advance;
                     }
@@ -1191,63 +1254,7 @@ impl GpuDrawer {
         if let Some(&region) = self.tab_glyph_regions.get(&c) {
             return region;
         }
-
-        let glyph = self.tab_atlas.get_or_insert(c);
-        let w = glyph.width;
-        let h = glyph.height;
-
-        if w == 0 || h == 0 {
-            let region = GlyphRegion {
-                u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0,
-                width: 0, height: 0, offset_x: 0.0, offset_y: 0.0,
-            };
-            self.tab_glyph_regions.insert(c, region);
-            return region;
-        }
-
-        if self.atlas_cursor_x + w > self.glyph_texture_size {
-            self.atlas_cursor_x = 0;
-            self.atlas_cursor_y += self.atlas_row_height;
-            self.atlas_row_height = 0;
-        }
-
-        // If the glyph would overflow the texture vertically, reset the atlas
-        if self.atlas_cursor_y + h > self.glyph_texture_size {
-            self.glyph_regions.clear();
-            self.tab_glyph_regions.clear();
-            self.atlas_cursor_x = 0;
-            self.atlas_cursor_y = 0;
-            self.atlas_row_height = 0;
-        }
-
-        let x = self.atlas_cursor_x;
-        let y = self.atlas_cursor_y;
-        self.atlas_cursor_x += w;
-        self.atlas_row_height = self.atlas_row_height.max(h);
-
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.glyph_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &glyph.bitmap,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-
-        let ts = self.glyph_texture_size as f32;
-        let region = GlyphRegion {
-            u0: x as f32 / ts, v0: y as f32 / ts,
-            u1: (x + w) as f32 / ts, v1: (y + h) as f32 / ts,
-            width: w, height: h,
-            offset_x: glyph.offset_x, offset_y: glyph.offset_y,
-        };
+        let region = self.upload_glyph(c, false, true);
         self.tab_glyph_regions.insert(c, region);
         region
     }
@@ -1257,84 +1264,24 @@ impl GpuDrawer {
         if let Some(&region) = self.glyph_regions.get(&cache_key) {
             return region;
         }
-
-        let glyph = if bold {
-            self.atlas.get_or_insert_bold(c)
-        } else {
-            self.atlas.get_or_insert(c)
-        };
-        let w = glyph.width;
-        let h = glyph.height;
-
-        if w == 0 || h == 0 {
-            let region = GlyphRegion {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 0.0,
-                v1: 0.0,
-                width: 0,
-                height: 0,
-                offset_x: 0.0,
-                offset_y: 0.0,
-            };
-            self.glyph_regions.insert(cache_key, region);
-            return region;
-        }
-
-        // Advance cursor, wrap to next row if needed
-        if self.atlas_cursor_x + w > self.glyph_texture_size {
-            self.atlas_cursor_x = 0;
-            self.atlas_cursor_y += self.atlas_row_height;
-            self.atlas_row_height = 0;
-        }
-
-        // If the glyph would overflow the texture vertically, reset the atlas
-        if self.atlas_cursor_y + h > self.glyph_texture_size {
-            self.glyph_regions.clear();
-            self.tab_glyph_regions.clear();
-            self.atlas_cursor_x = 0;
-            self.atlas_cursor_y = 0;
-            self.atlas_row_height = 0;
-        }
-
-        let x = self.atlas_cursor_x;
-        let y = self.atlas_cursor_y;
-        self.atlas_cursor_x += w;
-        self.atlas_row_height = self.atlas_row_height.max(h);
-
-        // Upload to GPU texture
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.glyph_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &glyph.bitmap,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let ts = self.glyph_texture_size as f32;
-        let region = GlyphRegion {
-            u0: x as f32 / ts,
-            v0: y as f32 / ts,
-            u1: (x + w) as f32 / ts,
-            v1: (y + h) as f32 / ts,
-            width: w,
-            height: h,
-            offset_x: glyph.offset_x,
-            offset_y: glyph.offset_y,
-        };
+        let region = self.upload_glyph(c, bold, false);
         self.glyph_regions.insert(cache_key, region);
+        region
+    }
+
+    fn upload_glyph(&mut self, c: char, bold: bool, tab: bool) -> GlyphRegion {
+        let atlas = if tab { &mut self.tab_atlas } else { &mut self.atlas };
+        let glyph = if bold { atlas.get_or_insert_bold(c) } else { atlas.get_or_insert(c) };
+        if glyph.width == 0 || glyph.height == 0 {
+            return GlyphRegion::EMPTY;
+        }
+        let texture = if glyph.color { &mut self.color_texture } else { &mut self.glyph_texture };
+        let (region, restarted) = texture.upload(&self.queue, glyph);
+        if restarted {
+            // 같은 텍스처에 있던 영역만 다시 올리게 한다.
+            self.glyph_regions.retain(|_, r| r.color != region.color);
+            self.tab_glyph_regions.retain(|_, r| r.color != region.color);
+        }
         region
     }
 }
@@ -1630,5 +1577,24 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     fn tab_labels_stay_compact_off_macos() {
         assert_eq!((TAB_FONT_SIZE, TAB_BAR_PADDING), (12.8, 6.4));
+    }
+
+    #[test]
+    fn shelf_starts_a_new_row_and_restarts_when_full() {
+        let mut shelf = Shelf::default();
+        let half = GLYPH_TEXTURE_SIZE / 2;
+        assert_eq!(shelf.place(half, half), (0, 0, false));
+        assert_eq!(shelf.place(half, half), (half, 0, false));
+        assert_eq!(shelf.place(half, half), (0, half, false));
+        assert_eq!(shelf.place(half, half), (half, half, false));
+        assert_eq!(shelf.place(half, half), (0, 0, true));
+    }
+
+    #[test]
+    fn colour_glyphs_sit_on_the_cell_corner() {
+        let text = GlyphRegion { height: 10, offset_x: 1.0, offset_y: 2.0, ..GlyphRegion::EMPTY };
+        assert_eq!(text.origin(20.0, 40.0, 60.0), (21.0, 48.0));
+        let emoji = GlyphRegion { color: true, ..text };
+        assert_eq!(emoji.origin(20.0, 40.4, 60.0), (20.0, 40.0));
     }
 }

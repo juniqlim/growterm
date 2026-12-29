@@ -2,12 +2,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use unicode_width::UnicodeWidthChar;
+
+use crate::color_glyph;
 use crate::platform_font::{self, FontCandidates};
 
 pub struct RasterizedGlyph {
     pub width: u32,
     pub height: u32,
+    /// 단색이면 픽셀당 1바이트 농도, `color`면 4바이트 RGBA.
     pub bitmap: Vec<u8>,
+    /// 셀을 꽉 채우는 컬러 그림. 글자색을 입히지 않고 셀 왼쪽 위에 맞춰 그린다.
+    pub color: bool,
     pub offset_x: f32,
     pub offset_y: f32,
 }
@@ -256,12 +262,25 @@ impl GlyphAtlas {
 
     pub fn get_or_insert(&mut self, c: char) -> &RasterizedGlyph {
         if !self.cache.contains_key(&c) {
+            if Self::is_invisible(c) {
+                return self.cache.entry(c).or_insert(RasterizedGlyph {
+                    width: 0,
+                    height: 0,
+                    bitmap: Vec::new(),
+                    color: false,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                });
+            }
             // find_system_font borrows &mut self, so call it before taking &self refs
             let system_font_path = if self.font.lookup_glyph_index(c) != 0 || self.fallback_font().lookup_glyph_index(c) != 0 {
                 None
             } else if self.find_system_font(c) {
                 Some(self.char_to_font_path.get(&c).unwrap().clone())
             } else {
+                if let Some(glyph) = self.color_glyph(c) {
+                    return self.cache.entry(c).or_insert(glyph);
+                }
                 None
             };
 
@@ -281,6 +300,7 @@ impl GlyphAtlas {
                 width: metrics.width as u32,
                 height: metrics.height as u32,
                 bitmap,
+                color: false,
                 offset_x: metrics.xmin as f32,
                 offset_y: metrics.ymin as f32,
             });
@@ -288,7 +308,22 @@ impl GlyphAtlas {
         self.cache.get(&c).unwrap()
     }
 
+    fn color_glyph(&self, c: char) -> Option<RasterizedGlyph> {
+        let columns = UnicodeWidthChar::width(c).filter(|&w| w > 0)? as u32;
+        let (width, height) = (self.cell_width as u32 * columns, self.cell_height as u32);
+        let bitmap = color_glyph::rasterize(c, width, height)?;
+        Some(RasterizedGlyph { width, height, bitmap, color: true, offset_x: 0.0, offset_y: 0.0 })
+    }
+
+    /// 이모지를 잇거나 꾸미기만 하는 문자. 폰트에 따라 표식을 그려 두기도 해서 따로 거른다.
+    fn is_invisible(c: char) -> bool {
+        matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
+    }
+
     pub fn get_or_insert_bold(&mut self, c: char) -> &RasterizedGlyph {
+        if Self::is_invisible(c) {
+            return self.get_or_insert(c);
+        }
         if !self.bold_cache.contains_key(&c) {
             let font: &fontdue::Font = if self.bold_font().lookup_glyph_index(c) != 0 {
                 self.bold_font()
@@ -300,7 +335,8 @@ impl GlyphAtlas {
             } else if self.fallback_font().lookup_glyph_index(c) != 0 {
                 self.fallback_font()
             } else {
-                &self.font
+                // 볼드가 따로 없는 이모지와 시스템 폰트 글자
+                return self.get_or_insert(c);
             };
 
             let (metrics, bitmap) = font.rasterize(c, self.size);
@@ -309,6 +345,7 @@ impl GlyphAtlas {
                 width: metrics.width as u32,
                 height: metrics.height as u32,
                 bitmap,
+                color: false,
                 offset_x: metrics.xmin as f32,
                 offset_y: metrics.ymin as f32,
             });
@@ -485,8 +522,38 @@ mod tests {
         atlas.font_candidates = |_, _| panic!("should not ask the OS again");
         assert!(atlas.find_system_font('힣'));
     }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn emoji_become_colour_glyphs_the_size_of_their_cells() {
+        let mut atlas = GlyphAtlas::new(32.0, None);
+        let (cw, ch) = atlas.cell_size();
+        for bold in [false, true] {
+            let glyph = if bold { atlas.get_or_insert_bold('🧠') } else { atlas.get_or_insert('🧠') };
+            assert!(glyph.color);
+            assert_eq!((glyph.width, glyph.height), (cw as u32 * 2, ch as u32));
+            assert_eq!(glyph.bitmap.len() as u32, glyph.width * glyph.height * 4);
+        }
+        assert!(atlas.system_font_cache.is_empty(), "이모지 폰트를 fontdue로 읽으면 메모리만 쓴다");
+    }
+
+    #[test]
+    fn text_glyphs_stay_monochrome() {
+        let mut atlas = GlyphAtlas::new(32.0, None);
+        for c in ['A', '한', '☕'] {
+            let glyph = atlas.get_or_insert(c);
+            assert!(!glyph.color && glyph.width > 0, "{c}");
+        }
+    }
+
+    #[test]
+    fn invisible_joiners_draw_nothing() {
+        let mut atlas = GlyphAtlas::new(32.0, None);
+        // 연결 문자에 표식을 그려 둔 폰트를 본문 폰트로 쓰는 경우
+        atlas.font = Arc::new(GlyphAtlas::load_fallback_font(32.0));
+        for c in ['\u{FE0F}', '\u{200D}'] {
+            assert_eq!(atlas.get_or_insert(c).width, 0);
+            assert_eq!(atlas.get_or_insert_bold(c).width, 0);
+        }
+    }
 }
-
-
-
-

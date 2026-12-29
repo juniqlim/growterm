@@ -731,6 +731,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "core-foundation",
+ "core-graphics",
  "core-text",
  "fontdue",
  "growterm-grid",
