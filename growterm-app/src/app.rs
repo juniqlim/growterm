@@ -1311,6 +1311,7 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                         if dump_file.exists() {
                             continue;
                         }
+                        let show_tab_bar = tabs.show_tab_bar();
                         if let Some(tab) = tabs.active_tab_mut() {
                             let state = tab.terminal.lock_recover();
                             let has_content =
@@ -1324,7 +1325,20 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                                     });
                             if has_content {
                                 let (crow, ccol) = state.grid.cursor_pos();
-                                let mut dump = format!("cursor:{crow},{ccol}\ngrid:\n");
+                                let content_y = |under_title_bar| {
+                                    crate::tab::content_y_offset(
+                                        show_tab_bar,
+                                        drawer.tab_bar_height(),
+                                        title_bar_height,
+                                        under_title_bar,
+                                    )
+                                };
+                                // Where the first row starts, and how far down the bars reach.
+                                let top = content_y(crate::tab::slides_under_title_bar(&state.grid));
+                                let covered = content_y(false);
+                                let mut dump = format!(
+                                    "cursor:{crow},{ccol}\nlayout:{top},{covered}\ngrid:\n"
+                                );
                                 for (row_idx, row) in state.grid.cells().iter().enumerate() {
                                     let mut text: String = row
                                         .iter()

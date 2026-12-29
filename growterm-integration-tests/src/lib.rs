@@ -53,11 +53,25 @@ pub fn parse_dump(content: &str) -> (u16, u16, Vec<String>) {
     let row: u16 = parts.next().unwrap().parse().unwrap();
     let col: u16 = parts.next().unwrap().parse().unwrap();
 
+    let layout = lines.next().expect("missing layout line");
+    assert!(layout.starts_with("layout:"), "bad layout line: {layout}");
+
     let grid_header = lines.next().expect("missing grid header");
     assert_eq!(grid_header, "grid:");
 
     let rows: Vec<String> = lines.map(|l| l.to_string()).collect();
     (row, col, rows)
+}
+
+/// Parse the dump's layout: where the first row starts and how far down the
+/// title and tab bars reach, in pixels.
+pub fn parse_layout(content: &str) -> (f32, f32) {
+    let layout = content
+        .lines()
+        .find_map(|line| line.strip_prefix("layout:"))
+        .expect("missing layout line");
+    let (top, covered) = layout.split_once(',').expect("bad layout line");
+    (top.parse().unwrap(), covered.parse().unwrap())
 }
 
 /// Parse the dump file, returning only grid rows (ignoring cursor).
