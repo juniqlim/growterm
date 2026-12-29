@@ -4,7 +4,7 @@ mod renderer;
 
 pub use atlas::{GlyphAtlas, LazyFonts};
 pub use platform_font::FontCandidates;
-pub use renderer::{GpuDrawer, TabBarInfo};
+pub use renderer::{Frame, GpuDrawer, TabBarInfo};
 
 #[cfg(test)]
 mod tests {

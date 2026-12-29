@@ -5,6 +5,8 @@ use std::time::Duration;
 #[path = "../../growterm-pty/src/test_shell.rs"]
 pub mod test_shell;
 
+pub mod frame;
+
 /// This package is excluded from the workspace, so cargo has to be pointed at
 /// the workspace manifest: selecting growterm-app from here makes cargo panic,
 /// and this package's own target directory is not where the binary lands.
@@ -88,7 +90,7 @@ pub fn wait_for_dump(
 ) -> Option<String> {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
         if dump_path.exists() {
             if let Ok(content) = std::fs::read_to_string(dump_path) {
                 if !content.is_empty() {
@@ -106,8 +108,7 @@ pub fn wait_for_dump(
 }
 
 /// Poll dumps until one satisfies `predicate`; returns the last one seen.
-/// The app writes a dump only when the file is missing, so each unsatisfying
-/// one is removed to ask for the next.
+/// The app replaces the file each time the screen changes.
 pub fn wait_for_dump_matching(
     dump_path: &std::path::Path,
     timeout: Duration,
@@ -124,7 +125,6 @@ pub fn wait_for_dump_matching(
         if predicate(&content) {
             return Some(content);
         }
-        let _ = std::fs::remove_file(dump_path);
         last = Some(content);
     }
 }

@@ -347,6 +347,11 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
     let mut scroll_accum: f64 = 0.0;
     let mut deferred: Option<AppEvent> = None;
     let grid_dump_path = std::env::var("GROWTERM_GRID_DUMP").ok();
+    // The pixels that go with the grid dump, written just before it.
+    let frame_dump_path = std::env::var("GROWTERM_FRAME_DUMP").ok();
+    if frame_dump_path.is_some() && !drawer.enable_capture() {
+        eprintln!("growterm: this display cannot be captured");
+    }
     let test_input = std::env::var("GROWTERM_TEST_INPUT").ok();
     let test_dropped_path = std::env::var("GROWTERM_TEST_DROPPED_PATH").ok();
     let mut test_input_sent = false;
@@ -1302,67 +1307,27 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                 {
                     window.set_title(&title);
                 }
+                let dump_before = grid_dump_path.as_ref().and_then(|_| {
+                    dump_active_tab(&tabs, &preedit, drawer.tab_bar_height(), title_bar_height)
+                });
                 if let Some(f) = flog.as_mut() { f.log("render_start"); }
                 do_render!();
                 if let Some(f) = flog.as_mut() { f.log("render_done"); }
                 if was_dirty || preedit_changed {
                     if let Some(ref path) = grid_dump_path {
-                        let dump_file = std::path::Path::new(path);
-                        if dump_file.exists() {
+                        // Output may arrive while the frame is drawn. Then the
+                        // two would not match, and another redraw is coming.
+                        let dump = dump_active_tab(
+                            &tabs,
+                            &preedit,
+                            drawer.tab_bar_height(),
+                            title_bar_height,
+                        );
+                        if dump != dump_before {
                             continue;
                         }
-                        let show_tab_bar = tabs.show_tab_bar();
                         if let Some(tab) = tabs.active_tab_mut() {
-                            let state = tab.terminal.lock_recover();
-                            let has_content =
-                                state
-                                    .grid
-                                    .cells()
-                                    .iter()
-                                    .any(|row: &Vec<growterm_types::Cell>| {
-                                        row.iter()
-                                            .any(|c| c.character != '\0' && c.character != ' ')
-                                    });
-                            if has_content {
-                                let (crow, ccol) = state.grid.cursor_pos();
-                                let content_y = |under_title_bar| {
-                                    crate::tab::content_y_offset(
-                                        show_tab_bar,
-                                        drawer.tab_bar_height(),
-                                        title_bar_height,
-                                        under_title_bar,
-                                    )
-                                };
-                                // Where the first row starts, and how far down the bars reach.
-                                let top = content_y(crate::tab::slides_under_title_bar(&state.grid));
-                                let covered = content_y(false);
-                                let mut dump = format!(
-                                    "cursor:{crow},{ccol}\nlayout:{top},{covered}\ngrid:\n"
-                                );
-                                for (row_idx, row) in state.grid.cells().iter().enumerate() {
-                                    let mut text: String = row
-                                        .iter()
-                                        .map(|c: &growterm_types::Cell| c.character)
-                                        .collect();
-                                    // Overlay preedit at cursor position
-                                    if !preedit.is_empty() && row_idx == crow as usize {
-                                        let col = ccol as usize;
-                                        let mut chars: Vec<char> = text.chars().collect();
-                                        for (j, pc) in preedit.chars().enumerate() {
-                                            let pos = col + j;
-                                            while chars.len() <= pos {
-                                                chars.push(' ');
-                                            }
-                                            chars[pos] = pc;
-                                        }
-                                        text = chars.into_iter().collect();
-                                    }
-                                    dump.push_str(
-                                        text.trim_end_matches(|c: char| c == '\0' || c == ' '),
-                                    );
-                                    dump.push('\n');
-                                }
-                                drop(state);
+                            if let Some(dump) = dump {
                                 if let Some(ref dropped_path) = test_dropped_path {
                                     if !test_drop_sent && !dropped_path.is_empty() {
                                         test_drop_sent = true;
@@ -1379,7 +1344,19 @@ pub fn run(window: Arc<MacWindow>, rx: mpsc::Receiver<AppEvent>, mut drawer: Gpu
                                         continue;
                                     }
                                 }
-                                let _ = std::fs::write(path, &dump);
+                                if let Some((path, frame)) =
+                                    frame_dump_path.as_ref().zip(drawer.last_frame())
+                                {
+                                    let (cell_w, cell_h) = drawer.cell_size();
+                                    let mut data = format!(
+                                        "{},{},{cell_w},{cell_h}\n",
+                                        frame.width, frame.height
+                                    )
+                                    .into_bytes();
+                                    data.extend_from_slice(&frame.rgba);
+                                    write_whole(path, &data);
+                                }
+                                write_whole(path, dump.as_bytes());
                             }
                         }
                     }
@@ -1578,6 +1555,58 @@ fn spawn_new_window() {
         if let Ok(child) = std::process::Command::new(exe).spawn() {
             reap_in_background(child);
         }
+    }
+}
+
+/// The screen as text for the tests, or `None` while it is still empty.
+fn dump_active_tab(
+    tabs: &TabManager,
+    preedit: &str,
+    tab_bar_height: f32,
+    title_bar_height: f32,
+) -> Option<String> {
+    let state = tabs.active_tab()?.terminal.lock_recover();
+    let grid = &state.grid;
+    let blank = |c: char| c == '\0' || c == ' ';
+    if grid.cells().iter().flatten().all(|c| blank(c.character)) {
+        return None;
+    }
+    let content_y = |under_title_bar| {
+        crate::tab::content_y_offset(
+            tabs.show_tab_bar(),
+            tab_bar_height,
+            title_bar_height,
+            under_title_bar,
+        )
+    };
+    // Where the first row starts, and how far down the bars reach.
+    let top = content_y(crate::tab::slides_under_title_bar(grid));
+    let covered = content_y(false);
+    let (cursor_row, cursor_col) = grid.cursor_pos();
+    let mut dump = format!("cursor:{cursor_row},{cursor_col}\nlayout:{top},{covered}\ngrid:\n");
+    for (row_idx, row) in grid.cells().iter().enumerate() {
+        let mut chars: Vec<char> = row.iter().map(|c| c.character).collect();
+        // Overlay preedit at cursor position
+        if row_idx == cursor_row as usize {
+            for (pos, pc) in (cursor_col as usize..).zip(preedit.chars()) {
+                if chars.len() <= pos {
+                    chars.resize(pos + 1, ' ');
+                }
+                chars[pos] = pc;
+            }
+        }
+        let text: String = chars.into_iter().collect();
+        dump.push_str(text.trim_end_matches(blank));
+        dump.push('\n');
+    }
+    Some(dump)
+}
+
+/// Replace a file in one step, so a reader never sees half of it.
+fn write_whole(path: &str, data: &[u8]) {
+    let partial = format!("{path}.partial");
+    if std::fs::write(&partial, data).is_ok() {
+        let _ = std::fs::rename(&partial, path);
     }
 }
 

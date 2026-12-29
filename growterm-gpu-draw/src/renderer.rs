@@ -49,6 +49,16 @@ pub struct GpuDrawer {
     glyph_regions: std::collections::HashMap<(char, bool), GlyphRegion>,
     tab_glyph_regions: std::collections::HashMap<char, GlyphRegion>,
     surface_dirty: bool,
+    can_capture: bool,
+    capture: bool,
+    last_frame: Option<Frame>,
+}
+
+/// The pixels of a drawn frame, 4 bytes each: red, green, blue, alpha.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +164,11 @@ impl GpuDrawer {
             vec![]
         };
 
+        let can_capture = surface_caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
+            && matches!(
+                render_format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            );
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
@@ -425,6 +440,70 @@ impl GpuDrawer {
             glyph_regions: std::collections::HashMap::new(),
             tab_glyph_regions: std::collections::HashMap::new(),
             surface_dirty: false,
+            can_capture,
+            capture: false,
+            last_frame: None,
+        }
+    }
+
+    /// Keep a copy of every frame drawn from now on, for tests to look at.
+    /// Waits on the GPU each frame, so it is off unless asked for.
+    /// False if this surface cannot be read back.
+    pub fn enable_capture(&mut self) -> bool {
+        if self.can_capture {
+            self.surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
+            self.surface_dirty = true;
+            self.capture = true;
+        }
+        self.can_capture
+    }
+
+    pub fn last_frame(&self) -> Option<&Frame> {
+        self.last_frame.as_ref()
+    }
+
+    /// Copy what was drawn off the GPU.
+    fn read_back(&self, texture: &wgpu::Texture, mut encoder: wgpu::CommandEncoder) -> Frame {
+        let (width, height) = (texture.width(), texture.height());
+        let row_bytes = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = row_bytes.div_ceil(align) * align;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |result| {
+            result.expect("map the captured frame");
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+
+        let bgra = self.render_format == wgpu::TextureFormat::Bgra8Unorm;
+        let mut rgba = Vec::with_capacity((row_bytes * height) as usize);
+        for row in buffer.slice(..).get_mapped_range().chunks(padded as usize) {
+            for pixel in row[..row_bytes as usize].chunks_exact(4) {
+                let [a, b, c, d] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                rgba.extend(if bgra { [c, b, a, d] } else { [a, b, c, d] });
+            }
+        }
+        Frame {
+            width,
+            height,
+            rgba,
         }
     }
 
@@ -1093,7 +1172,11 @@ impl GpuDrawer {
             }
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        if self.capture {
+            self.last_frame = Some(self.read_back(&output.texture, encoder));
+        } else {
+            self.queue.submit(std::iter::once(encoder.finish()));
+        }
         output.present();
     }
 

@@ -66,8 +66,7 @@ fn echo_korean_output_appears_in_app() {
         &bin,
         &dump_path,
         // 입력한 명령줄이 아니라 실행 결과만 일치하도록 나눠 쓴다.
-        // sleep은 명령줄 덤프를 지운 뒤에 결과가 그려지게 한다.
-        "sleep 1; echo 안녕''하세요\n",
+        "echo 안녕''하세요\n",
     );
 
     let dump_content =
