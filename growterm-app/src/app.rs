@@ -45,6 +45,7 @@ impl FreezeLog {
 use crate::copy_mode::CopyMode;
 use crate::header::Header;
 use crate::overlay::{self, Overlay};
+use crate::pointer::{Drag, Layout, Pointer, Press, Release};
 use crate::pomodoro::{Pomodoro, TickResult};
 use crate::search_mode::SearchMode;
 use crate::selection::{self, Selection};
@@ -84,29 +85,6 @@ fn type_into_search(search_mode: &mut SearchMode, text: &str, tabs: &TabManager)
         search_mode.push_char(c);
     }
     refresh_search(search_mode, tabs);
-}
-
-/// 누른 버튼을 탭 안의 프로그램이 받았는지. 드래그와 떼기는 누를 때의 결정을 따른다.
-#[derive(Default)]
-struct MousePress {
-    to_program: bool,
-}
-
-impl MousePress {
-    /// `tracking`은 프로그램이 마우스를 쓰는지. 프로그램에 넘겨야 하면 true.
-    /// Shift를 누르고 있으면 터미널이 글자 선택에 쓴다.
-    fn press(&mut self, tracking: bool, modifiers: Modifiers) -> bool {
-        self.to_program = tracking && !modifiers.contains(Modifiers::SHIFT);
-        self.to_program
-    }
-
-    fn held_by_program(&self) -> bool {
-        self.to_program
-    }
-
-    fn release(&mut self) -> bool {
-        std::mem::take(&mut self.to_program)
-    }
 }
 
 /// Send an SGR mouse report to the active tab if its program tracks the mouse
@@ -493,20 +471,14 @@ pub fn run(
     window.watch_config(crate::config::config_path(), crate::config::pomodoro_reset_path());
     apply_transparent_mode(&window, &mut header, config.transparent_tab_bar);
     let mut overlay = Overlay::default();
-    let mut scrollbar_dragging = false;
-    const SCROLLBAR_HIT_WIDTH: f32 = 20.0;
-    let mut tab_dragging: Option<usize> = None;
-    let mut tab_drag_start_x: f32 = 0.0;
-    let mut mouse_press = MousePress::default();
-    // 닫기 버튼을 누른 채인 탭의 id. 버튼 위에서 떼야 닫힌다.
-    let mut tab_close_pressed: Option<u64> = None;
-    let mut mouse_pos: (f32, f32) = (-1.0, -1.0);
-    macro_rules! tab_hover {
+    let mut pointer = Pointer::default();
+    macro_rules! layout {
         () => {
-            if tab_dragging.is_some() {
-                None
-            } else {
-                tabs.tab_hover_at(mouse_pos.0, mouse_pos.1, window.inner_size().0 as f32, drawer.tab_bar_height(), header.covering_height())
+            Layout {
+                tabs: &tabs,
+                header: &header,
+                screen_width: window.inner_size().0 as f32,
+                tab_bar_height: drawer.tab_bar_height(),
             }
         };
     }
@@ -527,7 +499,7 @@ pub fn run(
     macro_rules! do_render {
         () => {{
             let now = Instant::now();
-            let show_scrollbar = scrollbar_dragging || overlay.scrollbar_visible(now);
+            let show_scrollbar = pointer.scrolling() || overlay.scrollbar_visible(now);
             window.set_has_selection(!sel.is_empty());
             let search_hl = search_mode.highlight_ranges();
             let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
@@ -536,8 +508,8 @@ pub fn run(
             } else {
                 None
             };
-            let hover = tab_hover!();
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, overlay.underlined(), pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, overlay.flashing_rows(now), tab_dragging, hover, &header, &search_hl, search_cur, search_bar_info, tint_now!()) {
+            let hover = pointer.hovered_tab(&layout!());
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, overlay.underlined(), pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, overlay.flashing_rows(now), pointer.dragged_tab(), hover, &header, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
@@ -644,7 +616,7 @@ pub fn run(
                 break;
             }
             // 끌던 탭의 순번이 달라졌을 수 있다.
-            tab_dragging = None;
+            pointer.forget_tab();
             do_render!();
         }
         // Where the terminal's first row starts, below the bars.
@@ -1087,171 +1059,101 @@ pub fn run(
                 }
             }
             AppEvent::MouseDown(x, y, modifiers) => {
-                // 닫기 버튼. 화면에 보이던 버튼만 눌린다.
-                let shown = tab_hover!();
-                mouse_pos = (x as f32, y as f32);
-                if let Some(hover) = tab_hover!() {
-                    if hover.on_close && shown.is_some_and(|s| s.index == hover.index) {
-                        tab_close_pressed = Some(tabs.tabs()[hover.index].id);
-                        window.request_redraw();
-                        continue;
-                    }
-                }
-
-                // Tab bar click: start drag
-                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(header.covering_height())) {
-                    let screen_w = window.inner_size().0 as f32;
-                    if let Some(index) = tabs.tab_index_at_x(x as f32, screen_w) {
-                        tab_dragging = Some(index);
-                        tab_drag_start_x = x as f32;
-                        window.request_redraw();
-                    }
-                    continue;
-                }
-
-                // Mouse tracking: send SGR report to PTY
-                let tracking = tabs.active_tab().is_some_and(|t| t.mouse_mode.load(Ordering::Relaxed) > 0);
-                if mouse_press.press(tracking, modifiers) {
-                    report_mouse(&mut tabs, 1, x, y, content_top, drawer.cell_size(), 0, 'M');
-                    // Shift+드래그로 남긴 선택은 보통 클릭으로 지운다.
-                    if !sel.is_empty() {
-                        sel.clear();
-                        window.request_redraw();
-                    }
-                    continue;
-                }
-
-                // Scrollbar area click: start dragging
-                let screen_w = window.inner_size().0 as f32;
-                let screen_h = window.inner_size().1 as f32;
-                if (x as f32) >= screen_w - SCROLLBAR_HIT_WIDTH {
-                    let has_scrollback_content = tabs.active_tab().map_or(false, |tab| {
-                        tab.terminal.lock_recover().grid.scrollback_len() > 0
-                    });
-                    if has_scrollback_content {
-                        scrollbar_dragging = true;
-                        apply_scrollbar_drag(&tabs, y, screen_h, content_top);
-                        render_with_scrollbar!();
-                        continue;
-                    }
-                }
-
-                let (abs_row, col) = cell_at!(x, y);
-
-                // Cmd+Click: open URL under cursor
-                if modifiers.contains(Modifiers::SUPER) {
-                    if let Some(tab) = tabs.active_tab() {
-                        let state = tab.terminal.lock_recover();
-                        if let Some(found_url) = selection::find_url_at_logical(&state.grid, abs_row, col as usize) {
-                            drop(state);
-                            open_url(&found_url);
-                        } else {
-                            drop(state);
-                        }
-                    }
-                    sel.clear();
-                    overlay.underline(Vec::new());
-                    window.request_redraw();
-                    continue;
-                }
-
-                sel.begin(abs_row, col);
-                window.request_redraw();
-            }
-            AppEvent::MouseDragged(x, y) => {
-                let shown = tab_hover!();
-                mouse_pos = (x as f32, y as f32);
-                if tab_hover!() != shown {
-                    window.request_redraw();
-                }
-                if tab_close_pressed.is_some() {
-                    continue;
-                }
-                if let Some(drag_idx) = tab_dragging {
-                    let screen_w = window.inner_size().0 as f32;
-                    if let Some(target) = tabs.tab_index_at_x(x as f32, screen_w) {
-                        if target != drag_idx {
-                            tabs.move_tab(drag_idx, target);
-                            tab_dragging = Some(target);
+                match pointer.press(x as f32, y as f32, modifiers, &layout!()) {
+                    Press::TabBar => window.request_redraw(),
+                    Press::ToProgram => {
+                        report_mouse(&mut tabs, 1, x, y, content_top, drawer.cell_size(), 0, 'M');
+                        // Shift+드래그로 남긴 선택은 보통 클릭으로 지운다.
+                        if !sel.is_empty() {
+                            sel.clear();
                             window.request_redraw();
                         }
                     }
-                    continue;
+                    Press::Scroll => {
+                        apply_scrollbar_drag(&tabs, y, window.inner_size().1 as f32, content_top);
+                        render_with_scrollbar!();
+                    }
+                    Press::OpenLink => {
+                        let (abs_row, col) = cell_at!(x, y);
+                        let found_url = tabs.active_tab().and_then(|tab| {
+                            selection::find_url_at_logical(&tab.terminal.lock_recover().grid, abs_row, col as usize)
+                        });
+                        if let Some(found_url) = found_url {
+                            open_url(&found_url);
+                        }
+                        sel.clear();
+                        overlay.underline(Vec::new());
+                        window.request_redraw();
+                    }
+                    Press::SelectText => {
+                        let (abs_row, col) = cell_at!(x, y);
+                        sel.begin(abs_row, col);
+                        window.request_redraw();
+                    }
                 }
-                // Mouse tracking: send SGR drag report to PTY
-                if mouse_press.held_by_program() {
-                    report_mouse(&mut tabs, 2, x, y, content_top, drawer.cell_size(), 32, 'M');
-                    continue;
-                }
-                if scrollbar_dragging {
-                    let screen_h = window.inner_size().1 as f32;
-                    apply_scrollbar_drag(&tabs, y, screen_h, content_top);
-                    render_with_scrollbar!();
-                } else if sel.active {
-                    let (abs_row, col) = cell_at!(x, y);
-                    sel.update(abs_row, col);
+            }
+            AppEvent::MouseDragged(x, y) => {
+                if pointer.hover(x as f32, y as f32, &layout!()) {
                     window.request_redraw();
+                }
+                match pointer.drag(x as f32, &layout!()) {
+                    Drag::Nothing => {}
+                    Drag::MoveTab { from, to } => {
+                        tabs.move_tab(from, to);
+                        window.request_redraw();
+                    }
+                    Drag::ToProgram => {
+                        report_mouse(&mut tabs, 2, x, y, content_top, drawer.cell_size(), 32, 'M');
+                    }
+                    Drag::Scroll => {
+                        apply_scrollbar_drag(&tabs, y, window.inner_size().1 as f32, content_top);
+                        render_with_scrollbar!();
+                    }
+                    Drag::SelectText => {
+                        if sel.active {
+                            let (abs_row, col) = cell_at!(x, y);
+                            sel.update(abs_row, col);
+                            window.request_redraw();
+                        }
+                    }
                 }
             }
             AppEvent::MouseUp(x, y) => {
-                mouse_pos = (x as f32, y as f32);
-                if let Some(id) = tab_close_pressed.take() {
-                    let released_on = tab_hover!().filter(|h| h.on_close).map(|h| h.index);
-                    if let Some(index) = tabs.index_of(id).filter(|i| Some(*i) == released_on) {
+                match pointer.release(x as f32, y as f32, &layout!()) {
+                    Release::Nothing => {}
+                    Release::Redraw => window.request_redraw(),
+                    Release::CloseTab(index) => {
                         // 닫기 버튼은 탭 바가 있을 때만 있으므로 탭이 하나는 남는다.
                         close_tab!(index);
+                        do_render!();
                     }
-                    do_render!();
-                    continue;
-                }
-                if let Some(drag_idx) = tab_dragging.take() {
-                    let screen_w = window.inner_size().0 as f32;
-                    // 탭바 밖으로 드롭하면 그 탭을 새 창으로 분리(tear-off).
-                    // 마지막 탭은 분리하지 않는다(원래 창이 빈 상태가 됨).
-                    let in_tab_bar = tabs.show_tab_bar()
-                        && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(header.covering_height()));
-                    if !in_tab_bar && tabs.tab_count() > 1 {
-                        if let Some(tab) = tabs.close_tab(drag_idx) {
+                    Release::SwitchTab(index) => {
+                        change_tab!(tabs.switch_to(index));
+                        window.request_redraw();
+                    }
+                    Release::TearOffTab(index) => {
+                        if let Some(tab) = tabs.close_tab(index) {
                             open_window(&config, Some(tab));
                             // 분리 후 남은 활성 탭 상태를 이 창에 맞게 복원.
                             restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
                         }
                         window.request_redraw();
-                        continue;
                     }
-                    let drag_distance = (x as f32 - tab_drag_start_x).abs();
-                    let tab_w = screen_w / tabs.tab_count().max(1) as f32;
-                    if drag_distance < tab_w * 0.3 {
-                        // Small movement = click: switch to tab
-                        change_tab!(tabs.switch_to(drag_idx));
+                    Release::ToProgram => {
+                        report_mouse(&mut tabs, 1, x, y, content_top, drawer.cell_size(), 0, 'm');
                     }
-                    window.request_redraw();
-                    continue;
-                }
-                if scrollbar_dragging {
-                    scrollbar_dragging = false;
-                    continue;
-                }
-                // Mouse tracking: 누름을 받은 프로그램은 어디서 떼든 알아야 한다.
-                if mouse_press.release() {
-                    report_mouse(&mut tabs, 1, x, y, content_top, drawer.cell_size(), 0, 'm');
-                    continue;
-                }
-                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(header.covering_height())) {
-                    continue;
-                }
-
-                if sel.active {
-                    let (abs_row, col) = cell_at!(x, y);
-                    sel.update(abs_row, col);
-                    sel.finish();
-                    window.request_redraw();
+                    Release::SelectText => {
+                        if sel.active {
+                            let (abs_row, col) = cell_at!(x, y);
+                            sel.update(abs_row, col);
+                            sel.finish();
+                            window.request_redraw();
+                        }
+                    }
                 }
             }
             AppEvent::MouseMoved(x, y, modifiers) => {
-                let shown = tab_hover!();
-                mouse_pos = (x as f32, y as f32);
-                if tab_hover!() != shown {
+                if pointer.hover(x as f32, y as f32, &layout!()) {
                     window.request_redraw();
                 }
                 // 음수 좌표는 포인터가 창 밖으로 나갔다는 뜻이다.
@@ -1519,7 +1421,7 @@ pub fn run(
                     tabs.insert_from(from, received);
                 }
                 // 끌던 탭의 순번이 달라졌을 수 있다.
-                tab_dragging = None;
+                pointer.forget_tab();
                 refit_tabs(&mut tabs, &window, &drawer, &header);
                 do_render!();
             }
@@ -2030,36 +1932,6 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
 mod tests {
     use super::*;
     use growterm_types::TerminalCommand;
-
-    #[test]
-    fn a_program_that_tracks_the_mouse_gets_the_whole_drag() {
-        let mut mouse = MousePress::default();
-        assert!(mouse.press(true, Modifiers::empty()));
-        assert!(mouse.held_by_program());
-        assert!(mouse.release());
-        assert!(!mouse.held_by_program());
-        assert!(!mouse.release());
-    }
-
-    #[test]
-    fn shift_keeps_the_drag_in_the_terminal() {
-        let mut mouse = MousePress::default();
-        assert!(!mouse.press(true, Modifiers::SHIFT));
-        assert!(!mouse.held_by_program());
-        assert!(!mouse.release());
-    }
-
-    #[test]
-    fn cmd_click_still_goes_to_the_program() {
-        assert!(MousePress::default().press(true, Modifiers::SUPER));
-    }
-
-    #[test]
-    fn the_terminal_keeps_the_mouse_when_no_program_tracks_it() {
-        let mut mouse = MousePress::default();
-        assert!(!mouse.press(false, Modifiers::empty()));
-        assert!(!mouse.release());
-    }
 
     #[test]
     fn small_scrolls_add_up_to_a_line() {

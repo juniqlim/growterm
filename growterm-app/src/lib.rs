@@ -4,6 +4,7 @@ pub mod copy_mode;
 pub mod header;
 pub mod last_cwd;
 pub mod overlay;
+pub mod pointer;
 pub mod pomodoro;
 pub mod platform;
 pub mod response_timer;
