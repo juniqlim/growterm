@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use growterm_gpu_draw::TabHover;
 
+use crate::frame::FrameView;
 use crate::header::Header;
 use crate::lock::LockRecover;
 use crate::platform::Modifiers;
@@ -191,7 +192,7 @@ impl Pointer {
         self.hovered_tab(layout) != shown
     }
 
-    pub fn hovered_tab(&self, layout: &Layout) -> Option<TabHover> {
+    fn hovered_tab(&self, layout: &Layout) -> Option<TabHover> {
         if self.dragged_tab().is_some() {
             return None;
         }
@@ -205,7 +206,7 @@ impl Pointer {
         )
     }
 
-    pub fn dragged_tab(&self) -> Option<usize> {
+    fn dragged_tab(&self) -> Option<usize> {
         match self.held {
             Held::Tab { index, .. } => Some(index),
             _ => None,
@@ -219,14 +220,26 @@ impl Pointer {
         }
     }
 
-    pub fn scrolling(&self) -> bool {
+    fn scrolling(&self) -> bool {
         self.held == Held::Scrollbar
+    }
+
+    /// 끌거나 가리키는 탭을 화면에 담는다. 스크롤바는 잡고 있는 동안 계속 보인다.
+    pub fn show_on(&self, view: &mut FrameView, layout: &Layout) {
+        if self.scrolling() {
+            view.show_scrollbar();
+        }
+        if let Some(tab_bar) = &mut view.tab_bar {
+            tab_bar.dragging_index = self.dragged_tab();
+            tab_bar.hover = self.hovered_tab(layout);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection::Selection;
     use crate::tab::tests::dummy_tab;
 
     // 탭 바는 y 0..30, 탭이 둘이면 폭은 400씩, 닫기 버튼은 탭 왼쪽 30px.
@@ -439,5 +452,35 @@ mod tests {
         let mut pointer = Pointer::default();
         pointer.press(500.0, BAR_Y, NONE, &layout);
         assert_eq!(pointer.hovered_tab(&layout), None);
+    }
+
+    fn frame(pointer: &Pointer, layout: &Layout) -> FrameView<'static> {
+        let mut view = FrameView::new(layout, &Selection::default(), "").unwrap();
+        pointer.show_on(&mut view, layout);
+        view
+    }
+
+    #[test]
+    fn a_frame_shows_the_tab_under_the_pointer_or_the_one_being_dragged() {
+        let window = Window::new(2);
+        let layout = window.layout();
+        let mut pointer = Pointer::default();
+        pointer.hover(500.0, BAR_Y, &layout);
+        let bar = frame(&pointer, &layout).tab_bar.unwrap();
+        assert_eq!((bar.dragging_index, bar.hover.map(|h| h.index)), (None, Some(1)));
+
+        pointer.press(500.0, BAR_Y, NONE, &layout);
+        let bar = frame(&pointer, &layout).tab_bar.unwrap();
+        assert_eq!((bar.dragging_index, bar.hover), (Some(1), None));
+    }
+
+    #[test]
+    fn the_scrollbar_stays_while_it_is_held() {
+        let window = Window::new(1).with_scrollback();
+        let layout = window.layout();
+        let mut pointer = Pointer::default();
+        assert_eq!(frame(&pointer, &layout).scrollbar(), None);
+        pointer.press(790.0, BODY_Y, NONE, &layout);
+        assert!(frame(&pointer, &layout).scrollbar().is_some());
     }
 }

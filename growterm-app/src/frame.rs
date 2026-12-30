@@ -34,7 +34,8 @@ impl SearchBar<'_> {
     }
 }
 
-/// 화면 한 장에 필요한 값. 탭에서 읽는 것은 `new`가 채우고 나머지는 비워 둔다.
+/// 화면 한 장에 필요한 값. 탭에서 읽는 것은 `new`가 채우고, 나머지는 그 값을 아는
+/// 타입이 `show_on`에서 스스로 담는다.
 pub struct FrameView<'a> {
     cells: Vec<Vec<Cell>>,
     palette: TerminalPalette,
@@ -50,8 +51,9 @@ pub struct FrameView<'a> {
     title_height: f32,
     content_top: f32,
 
-    /// 손잡이의 위치와 높이. 전체에 대한 비율이다.
-    pub scrollbar: Option<(f32, f32)>,
+    /// 스크롤바 손잡이의 위치와 높이. 전체에 대한 비율이다.
+    thumb: Option<(f32, f32)>,
+    scrollbar_shown: bool,
     pub tab_bar: Option<TabBarInfo>,
     pub underlined: &'a [Range],
     pub flashing_rows: Option<(u16, u16)>,
@@ -84,8 +86,9 @@ impl<'a> FrameView<'a> {
             opacity: layout.header.opacity(),
             title_height: layout.header.covering_height(),
             content_top: layout.header.content_top(layout.tabs, layout.tab_bar_height, grid),
-            scrollbar: (grid.scrollback_len() > 0)
+            thumb: (grid.scrollback_len() > 0)
                 .then(|| (first_row as f32 / total, grid.cells().len() as f32 / total)),
+            scrollbar_shown: false,
             cells,
             tab_bar: None,
             underlined: &[],
@@ -108,6 +111,15 @@ impl<'a> FrameView<'a> {
             });
         }
         Some(view)
+    }
+
+    pub fn show_scrollbar(&mut self) {
+        self.scrollbar_shown = true;
+    }
+
+    /// 보일 스크롤바. 지나간 줄이 없으면 보이라고 해도 없다.
+    pub fn scrollbar(&self) -> Option<(f32, f32)> {
+        self.thumb.filter(|_| self.scrollbar_shown)
     }
 
     /// 꾸미기까지 마친 그릴 목록.
@@ -179,7 +191,7 @@ fn write_search_bar(commands: &mut [RenderCommand], row: u16, text: &str) {
 pub fn paint(drawer: &mut GpuDrawer, view: &FrameView) {
     drawer.draw(
         &view.commands(),
-        view.scrollbar,
+        view.scrollbar(),
         view.tab_bar.as_ref(),
         view.is_break,
         view.break_text.as_deref(),
@@ -192,7 +204,7 @@ pub fn paint(drawer: &mut GpuDrawer, view: &FrameView) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::header::Header;
     use crate::tab::tests::dummy_tab;
@@ -200,7 +212,7 @@ mod tests {
 
     const TAB_BAR_H: f32 = 30.0;
 
-    fn tabs_showing(count: usize, output: &[u8]) -> TabManager {
+    pub(crate) fn tabs_showing(count: usize, output: &[u8]) -> TabManager {
         let mut tabs = TabManager::new();
         for _ in 0..count {
             tabs.add_tab(dummy_tab());
@@ -213,14 +225,14 @@ mod tests {
         tabs
     }
 
-    fn view<'a>(tabs: &TabManager, preedit: &'a str) -> FrameView<'a> {
+    pub(crate) fn view<'a>(tabs: &TabManager, preedit: &'a str) -> FrameView<'a> {
         let header = Header::new(false, 1.0);
         let layout = Layout { tabs, header: &header, screen_width: 800.0, tab_bar_height: TAB_BAR_H };
         FrameView::new(&layout, &Selection::default(), preedit).unwrap()
     }
 
     /// 0부터 99까지 한 줄에 하나씩. 화면은 24줄이고 맨 위는 76이다.
-    fn hundred_lines() -> Vec<u8> {
+    pub(crate) fn hundred_lines() -> Vec<u8> {
         (0..100).map(|n| n.to_string()).collect::<Vec<_>>().join("\r\n").into_bytes()
     }
 
@@ -264,12 +276,22 @@ mod tests {
 
     #[test]
     fn the_scrollbar_tells_where_the_screen_is() {
-        assert_eq!(view(&tabs_showing(1, b"ab"), "").scrollbar, None);
+        let scrollbar = |tabs: &TabManager| {
+            let mut view = view(tabs, "");
+            view.show_scrollbar();
+            view.scrollbar()
+        };
+        assert_eq!(scrollbar(&tabs_showing(1, b"ab")), None);
 
         let tabs = tabs_showing(1, &hundred_lines());
-        assert_eq!(view(&tabs, "").scrollbar, Some((0.76, 0.24)));
+        assert_eq!(scrollbar(&tabs), Some((0.76, 0.24)));
         tabs.active_tab().unwrap().terminal.lock_recover().grid.set_scroll_offset(76);
-        assert_eq!(view(&tabs, "").scrollbar, Some((0.0, 0.24)));
+        assert_eq!(scrollbar(&tabs), Some((0.0, 0.24)));
+    }
+
+    #[test]
+    fn the_scrollbar_stays_hidden_until_asked_for() {
+        assert_eq!(view(&tabs_showing(1, &hundred_lines()), "").scrollbar(), None);
     }
 
     #[test]

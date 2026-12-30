@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::frame::FrameView;
 use crate::lock::LockRecover;
 
 #[cfg(test)]
@@ -160,7 +161,7 @@ impl Pomodoro {
         Arc::clone(&self.ai_response)
     }
 
-    pub fn coaching_lines(&self) -> Option<Vec<String>> {
+    fn coaching_lines(&self) -> Option<Vec<String>> {
         if !self.coaching || self.phase != Phase::Break {
             return None;
         }
@@ -176,6 +177,12 @@ impl Pomodoro {
                 "분석 중...".to_string(),
             ])
         }
+    }
+
+    /// 쉬는 동안 화면을 덮을 것을 담는다.
+    pub fn show_on(&self, view: &mut FrameView) {
+        view.is_break = self.is_input_blocked();
+        view.break_text = self.coaching_lines();
     }
 
     /// Returns display text for the timer, or None if idle.
@@ -371,6 +378,7 @@ fn local_date_and_timestamp() -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::tests::{tabs_showing, view};
     use std::time::Duration;
 
     fn enabled_pomodoro() -> Pomodoro {
@@ -802,4 +810,20 @@ mod tests {
         assert!(p.scrollback_snapshot.is_empty());
     }
 
+    #[test]
+    fn a_frame_is_covered_only_during_the_break() {
+        let tabs = tabs_showing(1, b"");
+        let now = Instant::now();
+        let mut p = enabled_pomodoro();
+        p.on_input_at(now, &[(0, 0)]);
+        let mut working = view(&tabs, "");
+        p.show_on(&mut working);
+        assert!(!working.is_break && working.break_text.is_none());
+
+        p.tick_at(now + Duration::from_secs(DEFAULT_WORK_SECS));
+        let mut resting = view(&tabs, "");
+        p.show_on(&mut resting);
+        assert!(resting.is_break);
+        assert_eq!(resting.break_text, p.coaching_lines());
+    }
 }

@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use crate::frame::FrameView;
+
 const SCROLLBAR_DURATION: Duration = Duration::from_millis(1500);
 pub const FLASH_DURATION: Duration = Duration::from_millis(150);
 
@@ -19,7 +21,7 @@ impl Overlay {
         self.scrollbar_until = Some(now + SCROLLBAR_DURATION);
     }
 
-    pub fn scrollbar_visible(&self, now: Instant) -> bool {
+    fn scrollbar_visible(&self, now: Instant) -> bool {
         self.scrollbar_until.is_some_and(|until| now < until)
     }
 
@@ -27,7 +29,7 @@ impl Overlay {
         self.flash = Some((first, last, now + FLASH_DURATION));
     }
 
-    pub fn flashing_rows(&self, now: Instant) -> Option<(u16, u16)> {
+    fn flashing_rows(&self, now: Instant) -> Option<(u16, u16)> {
         self.flash.filter(|&(_, _, until)| now < until).map(|(first, last, _)| (first, last))
     }
 
@@ -41,11 +43,21 @@ impl Overlay {
     pub fn underlined(&self) -> &[(u32, u16, u16)] {
         &self.underlined
     }
+
+    /// 지금 보일 것을 화면에 담는다.
+    pub fn show_on<'a>(&'a self, view: &mut FrameView<'a>, now: Instant) {
+        if self.scrollbar_visible(now) {
+            view.show_scrollbar();
+        }
+        view.flashing_rows = self.flashing_rows(now);
+        view.underlined = &self.underlined;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::tests::{hundred_lines, tabs_showing, view};
 
     #[test]
     fn nothing_is_shown_at_first() {
@@ -94,5 +106,27 @@ mod tests {
         assert!(!overlay.underline(vec![(7, 2, 9)]));
         assert!(overlay.underline(vec![]));
         assert!(overlay.underlined().is_empty());
+    }
+
+    #[test]
+    fn a_frame_shows_what_has_not_ended_yet() {
+        let tabs = tabs_showing(1, &hundred_lines());
+        let now = Instant::now();
+        let mut overlay = Overlay::default();
+        overlay.show_scrollbar(now);
+        overlay.flash_rows(3, 5, now);
+        overlay.underline(vec![(7, 2, 9)]);
+
+        let mut during = view(&tabs, "");
+        overlay.show_on(&mut during, now);
+        assert!(during.scrollbar().is_some());
+        assert_eq!(during.flashing_rows, Some((3, 5)));
+        assert_eq!(during.underlined, &[(7, 2, 9)]);
+
+        let mut after = view(&tabs, "");
+        overlay.show_on(&mut after, now + Duration::from_secs(2));
+        assert_eq!(after.scrollbar(), None);
+        assert_eq!(after.flashing_rows, None);
+        assert_eq!(after.underlined, &[(7, 2, 9)]);
     }
 }

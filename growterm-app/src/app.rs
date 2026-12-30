@@ -43,7 +43,7 @@ impl FreezeLog {
     }
 }
 use crate::copy_mode::CopyMode;
-use crate::frame::{paint, FrameView, SearchBar};
+use crate::frame::{paint, FrameView};
 use crate::header::Header;
 use crate::overlay::{self, Overlay};
 use crate::pointer::{Drag, Layout, Pointer, Press, Release};
@@ -499,28 +499,13 @@ pub fn run(
     }
     macro_rules! do_render {
         () => {{
-            let now = Instant::now();
             window.set_has_selection(!sel.is_empty());
             let layout = layout!();
             if let Some(mut view) = FrameView::new(&layout, &sel, &preedit) {
-                if !pointer.scrolling() && !overlay.scrollbar_visible(now) {
-                    view.scrollbar = None;
-                }
-                if let Some(tab_bar) = &mut view.tab_bar {
-                    tab_bar.dragging_index = pointer.dragged_tab();
-                    tab_bar.hover = pointer.hovered_tab(&layout);
-                }
-                view.underlined = overlay.underlined();
-                view.flashing_rows = overlay.flashing_rows(now);
-                view.search_matches = search_mode.highlight_ranges();
-                view.current_match = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
-                view.search_bar = search_mode.active.then(|| SearchBar {
-                    query: &search_mode.query,
-                    count: search_mode.matches.len(),
-                    current: search_mode.current,
-                });
-                view.is_break = pomodoro.is_input_blocked();
-                view.break_text = pomodoro.coaching_lines();
+                overlay.show_on(&mut view, Instant::now());
+                pointer.show_on(&mut view, &layout);
+                search_mode.show_on(&mut view);
+                pomodoro.show_on(&mut view);
                 view.unfocused_tint = tint_now!();
                 paint(&mut drawer, &view);
             }

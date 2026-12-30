@@ -1,5 +1,5 @@
 ## run @24,24
-- 화면에 필요한 값을 모아 FrameView에 담는다
+- FrameView를 만들어 각자 보일 것을 담게 한다
 - FrameView 하나를 넘겨 그리기를 시킨다
 
 협력자: FrameView, paint, Overlay, Pointer, SearchMode, Pomodoro
@@ -29,3 +29,24 @@
 
 ## GpuDrawer @672,24
 - 그릴 목록과 탭 바, 스크롤바를 화면에 그린다
+
+## Overlay @24,472
+- 지금 보일 스크롤바, 깜빡임, 링크 밑줄을 FrameView에 담는다
+
+협력자: FrameView
+
+## Pointer @348,472
+- 끌거나 가리키는 탭을 FrameView에 담는다
+- 스크롤바를 잡고 있으면 계속 보이게 한다
+
+협력자: FrameView
+
+## SearchMode @672,472
+- 찾은 글자와 검색 줄을 FrameView에 담는다
+
+협력자: FrameView
+
+## Pomodoro @996,472
+- 쉬는 동안 화면을 덮을 문구를 FrameView에 담는다
+
+협력자: FrameView

@@ -1,3 +1,4 @@
+use crate::frame::{FrameView, SearchBar};
 use crate::selection;
 
 /// A single search match: absolute row, start column, end column (exclusive).
@@ -116,17 +117,30 @@ impl SearchMode {
     }
 
     /// Get all match ranges as (abs_row, col_start, col_end) for rendering.
-    pub fn highlight_ranges(&self) -> Vec<(u32, u16, u16)> {
+    fn highlight_ranges(&self) -> Vec<(u32, u16, u16)> {
         self.matches
             .iter()
             .map(|m| (m.abs_row, m.col_start, m.col_end))
             .collect()
+    }
+
+    /// 찾은 글자와 검색 줄을 화면에 담는다.
+    pub fn show_on<'a>(&'a self, view: &mut FrameView<'a>) {
+        view.search_matches = self.highlight_ranges();
+        view.current_match = self.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
+        view.search_bar = self.active.then(|| SearchBar {
+            query: &self.query,
+            count: self.matches.len(),
+            current: self.current,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::tests::{tabs_showing, view};
+    use crate::lock::LockRecover;
     use growterm_grid::Grid;
     use growterm_types::TerminalCommand;
 
@@ -327,5 +341,34 @@ mod tests {
 
         // Should find "line" in all rows (scrollback + screen)
         assert_eq!(sm.matches.len(), 10);
+    }
+
+    #[test]
+    fn a_frame_shows_the_matches_and_the_search_bar() {
+        let tabs = tabs_showing(1, b"foo foo");
+        let mut sm = SearchMode::new();
+        sm.enter();
+        for c in "foo".chars() {
+            sm.push_char(c);
+        }
+        sm.search(&tabs.active_tab().unwrap().terminal.lock_recover().grid);
+
+        let mut view = view(&tabs, "");
+        sm.show_on(&mut view);
+        assert_eq!(view.search_matches, [(0, 0, 3), (0, 4, 7)]);
+        let current = sm.current_match().unwrap();
+        assert_eq!(view.current_match, Some((0, current.col_start, current.col_end)));
+        let bar = view.search_bar.unwrap();
+        assert_eq!((bar.query, bar.count, bar.current), ("foo", 2, sm.current));
+    }
+
+    #[test]
+    fn a_frame_has_no_search_bar_when_not_searching() {
+        let tabs = tabs_showing(1, b"foo");
+        let sm = SearchMode::new();
+        let mut view = view(&tabs, "");
+        sm.show_on(&mut view);
+        assert!(view.search_bar.is_none());
+        assert!(view.search_matches.is_empty());
     }
 }
