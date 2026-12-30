@@ -18,6 +18,50 @@ pub struct RasterizedGlyph {
     pub offset_y: f32,
 }
 
+/// 기울임 글자가 기준선에서 1px 올라갈 때 오른쪽으로 밀리는 양. 약 11도다.
+const SLANT: f32 = 0.2;
+
+impl RasterizedGlyph {
+    /// 기준선을 축으로 오른쪽으로 기울인 그림. 기울임 폰트를 따로 싣지 않으려고 쓴다.
+    /// 컬러 이모지는 기울이지 않는다.
+    pub fn slanted(&self) -> RasterizedGlyph {
+        let shift = |row: u32| (self.offset_y + (self.height - row) as f32 - 0.5) * SLANT;
+        let (left, width) = if self.color || self.width == 0 || self.height == 0 {
+            (0.0, self.width)
+        } else {
+            let left = shift(self.height - 1).floor();
+            (left, self.width + (shift(0).ceil() - left) as u32)
+        };
+        let bitmap = if width == self.width {
+            self.bitmap.clone()
+        } else {
+            let mut bitmap = vec![0.0f32; (width * self.height) as usize];
+            for row in 0..self.height {
+                let shift = shift(row) - left;
+                let (whole, part) = (shift as u32, shift.fract());
+                for x in 0..self.width {
+                    let ink = self.bitmap[(row * self.width + x) as usize] as f32;
+                    let to = (row * width + x + whole) as usize;
+                    // 픽셀 사이에 걸리면 양쪽에 나눠 담아 획이 계단지지 않게 한다.
+                    bitmap[to] += ink * (1.0 - part);
+                    if part > 0.0 {
+                        bitmap[to + 1] += ink * part;
+                    }
+                }
+            }
+            bitmap.into_iter().map(|a| a.round() as u8).collect()
+        };
+        RasterizedGlyph {
+            width,
+            height: self.height,
+            bitmap,
+            color: self.color,
+            offset_x: self.offset_x + left,
+            offset_y: self.offset_y,
+        }
+    }
+}
+
 /// The bold and CJK fonts cost ~200MB apiece once fontdue has parsed every
 /// glyph, and a session that draws neither Korean nor bold text never needs
 /// them. They load on first use, and every atlas in the window shares them.
@@ -538,5 +582,53 @@ mod tests {
             assert_eq!(atlas.get_or_insert(c).width, 0);
             assert_eq!(atlas.get_or_insert_bold(c).width, 0);
         }
+    }
+
+    /// 폭 1, 높이 `height`인 불투명 막대. 아래 끝이 기준선에서 `offset_y`만큼 위에 있다.
+    fn bar(height: u32, offset_y: f32) -> RasterizedGlyph {
+        RasterizedGlyph {
+            width: 1,
+            height,
+            bitmap: vec![255; height as usize],
+            color: false,
+            offset_x: 0.0,
+            offset_y,
+        }
+    }
+
+    /// `row`에서 잉크의 무게중심 x. 셀 원점이 기준이다.
+    fn ink_centre(g: &RasterizedGlyph, row: u32) -> f32 {
+        let start = (row * g.width) as usize;
+        let row = &g.bitmap[start..start + g.width as usize];
+        let total: f32 = row.iter().map(|&a| a as f32).sum();
+        let sum: f32 = row.iter().enumerate().map(|(x, &a)| x as f32 * a as f32).sum();
+        g.offset_x + sum / total
+    }
+
+    #[test]
+    fn slanting_leans_right_above_the_baseline_and_left_below() {
+        let slanted = bar(40, -20.0).slanted();
+        assert!((ink_centre(&slanted, 0) - 19.5 * SLANT).abs() < 0.05);
+        assert!((ink_centre(&slanted, 39) + 19.5 * SLANT).abs() < 0.05);
+        assert_eq!((slanted.height, slanted.offset_y), (40, -20.0));
+        assert_eq!(slanted.bitmap.len() as u32, slanted.width * slanted.height);
+    }
+
+    #[test]
+    fn slanting_keeps_all_the_ink() {
+        let slanted = bar(30, 0.0).slanted();
+        for row in slanted.bitmap.chunks_exact(slanted.width as usize) {
+            let ink: i32 = row.iter().map(|&a| a as i32).sum();
+            assert!((ink - 255).abs() <= 1, "{ink}");
+        }
+    }
+
+    #[test]
+    fn slanting_leaves_colour_and_empty_glyphs_alone() {
+        let emoji = RasterizedGlyph { color: true, bitmap: vec![9; 40], ..bar(10, 0.0) };
+        let slanted = emoji.slanted();
+        assert_eq!((slanted.width, slanted.bitmap), (1, vec![9; 40]));
+        let empty = RasterizedGlyph { width: 0, ..bar(0, 0.0) };
+        assert_eq!(empty.slanted().width, 0);
     }
 }

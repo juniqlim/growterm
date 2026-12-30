@@ -45,7 +45,7 @@ pub struct GpuDrawer {
     glyph_texture_bind_group: wgpu::BindGroup,
     atlas: GlyphAtlas,
     tab_atlas: GlyphAtlas,
-    glyph_regions: std::collections::HashMap<(char, bool), GlyphRegion>,
+    glyph_regions: std::collections::HashMap<(char, bool, bool), GlyphRegion>,
     tab_glyph_regions: std::collections::HashMap<char, GlyphRegion>,
     surface_dirty: bool,
     can_capture: bool,
@@ -731,8 +731,7 @@ impl GpuDrawer {
             if ch >= '\u{2580}' && ch <= '\u{259F}' && !(ch >= '\u{2591}' && ch <= '\u{2593}') {
                 continue;
             }
-            let bold = cmd.flags.contains(growterm_types::CellFlags::BOLD);
-            let _ = self.ensure_glyph_in_atlas(ch, bold);
+            let _ = self.ensure_glyph_in_atlas(ch, cmd.flags);
         }
 
         // Helper: push a fg-colored rectangle into bg_vertices
@@ -875,8 +874,7 @@ impl GpuDrawer {
                 }
             }
 
-            let bold = cmd.flags.contains(growterm_types::CellFlags::BOLD);
-            let region = self.ensure_glyph_in_atlas(cmd.character, bold);
+            let region = self.ensure_glyph_in_atlas(cmd.character, cmd.flags);
             if region.width == 0 || region.height == 0 {
                 continue;
             }
@@ -1229,24 +1227,28 @@ impl GpuDrawer {
         if let Some(&region) = self.tab_glyph_regions.get(&c) {
             return region;
         }
-        let region = self.upload_glyph(c, false, true);
+        let region = self.upload_glyph(c, false, false, true);
         self.tab_glyph_regions.insert(c, region);
         region
     }
 
-    fn ensure_glyph_in_atlas(&mut self, c: char, bold: bool) -> GlyphRegion {
-        let cache_key = (c, bold);
+    fn ensure_glyph_in_atlas(&mut self, c: char, flags: growterm_types::CellFlags) -> GlyphRegion {
+        let bold = flags.contains(growterm_types::CellFlags::BOLD);
+        let italic = flags.contains(growterm_types::CellFlags::ITALIC);
+        let cache_key = (c, bold, italic);
         if let Some(&region) = self.glyph_regions.get(&cache_key) {
             return region;
         }
-        let region = self.upload_glyph(c, bold, false);
+        let region = self.upload_glyph(c, bold, italic, false);
         self.glyph_regions.insert(cache_key, region);
         region
     }
 
-    fn upload_glyph(&mut self, c: char, bold: bool, tab: bool) -> GlyphRegion {
+    fn upload_glyph(&mut self, c: char, bold: bool, italic: bool, tab: bool) -> GlyphRegion {
         let atlas = if tab { &mut self.tab_atlas } else { &mut self.atlas };
         let glyph = if bold { atlas.get_or_insert_bold(c) } else { atlas.get_or_insert(c) };
+        let slanted = italic.then(|| glyph.slanted());
+        let glyph = slanted.as_ref().unwrap_or(glyph);
         if glyph.width == 0 || glyph.height == 0 {
             return GlyphRegion::EMPTY;
         }
