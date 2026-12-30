@@ -6,6 +6,7 @@ pub mod pomodoro;
 pub mod platform;
 pub mod response_timer;
 pub mod selection;
+pub mod shortcuts;
 pub mod tab;
 pub mod url;
 pub mod search_mode;

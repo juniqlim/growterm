@@ -8,6 +8,7 @@ mod pomodoro;
 mod platform;
 mod response_timer;
 mod selection;
+mod shortcuts;
 mod tab;
 mod url;
 mod window_registry;

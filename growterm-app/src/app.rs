@@ -46,6 +46,7 @@ use crate::copy_mode::CopyMode;
 use crate::pomodoro::{Pomodoro, TickResult};
 use crate::search_mode::SearchMode;
 use crate::selection::{self, Selection};
+use crate::shortcuts::{self, Action};
 use crate::tab::{Tab, TabManager};
 use crate::url;
 use crate::zoom;
@@ -636,286 +637,217 @@ pub fn run(
                 if modifiers.contains(Modifiers::SUPER)
                     && event_type != growterm_types::KeyEventType::Release
                 {
-                    // Cmd+N: new window (same process, in-app multi-window)
-                    // Cmd+Shift+N: 활성 탭을 새 창으로 분리(tear-off). 4단계에서
-                    // 드래그-아웃으로도 트리거되며, 이 단축키는 detach 단축키로 유지된다.
-                    if keycode == kc::ANSI_N {
-                        if modifiers.contains(Modifiers::SHIFT) {
+                    let Some(action) = shortcuts::action_for(keycode, modifiers, event_type) else {
+                        continue;
+                    };
+                    match action {
+                        Action::NewWindow => {
+                            open_window(&config, None);
+                        }
+                        Action::DetachTab => {
                             // 마지막 탭은 분리하지 않는다(원래 창이 빈 상태가 됨).
+                            // 탭을 탭바 밖으로 끌어내도 같은 일을 한다.
                             if tabs.tab_count() > 1 {
                                 if let Some(tab) = tabs.close_active() {
                                     open_window(&config, Some(tab));
                                 }
                             }
-                        } else {
-                            open_window(&config, None);
                         }
-                        continue;
-                    }
-
-                    // Cmd+Shift+D: 탭들을 창으로 나눠 모니터에 나란히 놓는다
-                    if keycode == kc::ANSI_D && modifiers.contains(Modifiers::SHIFT) {
-                        if event_type != growterm_types::KeyEventType::Press || !window.can_tile() {
-                            continue;
-                        }
-                        save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
-                        let Some(split) = tabs.split_into_tiles() else { continue };
-                        let count = split.detached.len() + 1;
-                        window.tile(crate::tab::tile_at(0, count));
-                        for (i, tab) in split.detached.into_iter().enumerate() {
-                            let index = i + 1;
-                            let cfg = config.clone();
-                            let origin = window.clone();
-                            crate::platform::spawn_window(config.window_size(), None, move |window, rx| {
-                                window.tile_on_screen_of(&origin, crate::tab::tile_at(index, count));
-                                launch_window(window.clone(), rx, cfg, Some(tab), None);
-                                // 새 창은 뜰 때마다 포커스를 가져가므로 모두 뜬 뒤로 미뤄진다.
-                                if index == split.focus {
-                                    window.focus();
-                                }
-                            });
-                        }
-                        if split.focus == 0 {
-                            window.focus();
-                        }
-                        restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
-                        // 창 크기가 그대로면 Resize가 오지 않으므로 직접 늘린다.
-                        if !tabs.show_tab_bar() {
-                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
-                        }
-                        do_render!();
-                        continue;
-                    }
-
-                    // Cmd+Shift+M: 모든 창의 탭을 이 창으로 모은다
-                    if keycode == kc::ANSI_M && modifiers.contains(Modifiers::SHIFT) {
-                        let windows = crate::window_registry::windows();
-                        let others: Vec<_> = windows.ids().into_iter().filter(|id| *id != window_id).collect();
-                        if event_type != growterm_types::KeyEventType::Press || others.is_empty() {
-                            continue;
-                        }
-                        tabs.set_origin(window_id);
-                        window.untile();
-                        for other in others.into_iter().filter_map(|id| windows.get(id)) {
-                            other.send(AppEvent::MergeInto(window_id));
-                        }
-                        continue;
-                    }
-
-                    // Cmd+T: new tab (inherit CWD from active tab)
-                    if keycode == kc::ANSI_T {
-                        let (cw, ch) = drawer.cell_size();
-                        let (w, h) = window.inner_size();
-                        let (cols, _rows) = zoom::calc_grid_size(w, h, cw, ch);
-                        let had_no_tab_bar = !tabs.show_tab_bar();
-                        // After adding a tab, tab bar will show — compute rows with tab bar
-                        let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), title_bar_height);
-                        let active_cwd = active_cwd(&tabs);
-                        match Tab::spawn_with_cwd(term_rows, cols, window.clone(), active_cwd.as_deref()) {
-                            Ok(mut tab) => {
-                                tab.response_timer.set_enabled(response_timer_enabled);
-                                save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
-                                tabs.add_tab(tab);
-                                // New tab has no copy mode state, so reset
-                                copy_mode = CopyMode::new();
-                                sel = Selection::default();
-                                window.set_copy_mode(false);
-                                preedit.clear();
-                                window.discard_marked_text();
-                                // Tab bar just appeared — shrink existing tabs by 1 row
-                                if had_no_tab_bar && tabs.show_tab_bar() {
-                                    resize_all_tabs(&mut tabs, cols, term_rows);
-                                }
+                        Action::SplitTabs => {
+                            if !window.can_tile() {
+                                continue;
                             }
-                            Err(e) => eprintln!("Failed to spawn tab: {e}"),
-                        }
-                        do_render!();
-                        continue;
-                    }
-
-                    // Cmd+W: close tab
-                    if keycode == kc::ANSI_W {
-                        let had_tab_bar = tabs.show_tab_bar();
-                        record_cwd(&tabs, window_id);
-                        tabs.close_active();
-                        if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
-                            window.close();
-                            break;
-                        }
-                        restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
-                        if had_tab_bar && !tabs.show_tab_bar() {
-                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
-                        }
-                        do_render!();
-                        continue;
-                    }
-
-                    // Cmd+` / Cmd+Shift+`: 다음/이전 창으로 포커스 이동
-                    if keycode == kc::ANSI_GRAVE {
-                        let windows = crate::window_registry::windows();
-                        let target = if modifiers.contains(Modifiers::SHIFT) {
-                            windows.prev_before(window_id)
-                        } else {
-                            windows.next_after(window_id)
-                        };
-                        focus_window(target);
-                        continue;
-                    }
-
-                    // Cmd+Shift+[ / Cmd+Shift+]: prev/next tab
-                    if modifiers.contains(Modifiers::SHIFT) {
-                        // Cmd+Shift+R: reload config — 메뉴(reloadConfig:)로 처리됨
-                        if keycode == kc::ANSI_LEFT_BRACKET {
-                            change_tab!(tabs.prev_tab());
+                            save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
+                            let Some(split) = tabs.split_into_tiles() else { continue };
+                            let count = split.detached.len() + 1;
+                            window.tile(crate::tab::tile_at(0, count));
+                            for (i, tab) in split.detached.into_iter().enumerate() {
+                                let index = i + 1;
+                                let cfg = config.clone();
+                                let origin = window.clone();
+                                crate::platform::spawn_window(config.window_size(), None, move |window, rx| {
+                                    window.tile_on_screen_of(&origin, crate::tab::tile_at(index, count));
+                                    launch_window(window.clone(), rx, cfg, Some(tab), None);
+                                    // 새 창은 뜰 때마다 포커스를 가져가므로 모두 뜬 뒤로 미뤄진다.
+                                    if index == split.focus {
+                                        window.focus();
+                                    }
+                                });
+                            }
+                            if split.focus == 0 {
+                                window.focus();
+                            }
+                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                            // 창 크기가 그대로면 Resize가 오지 않으므로 직접 늘린다.
+                            if !tabs.show_tab_bar() {
+                                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                            }
                             do_render!();
-                            continue;
                         }
-                        if keycode == kc::ANSI_RIGHT_BRACKET {
+                        Action::GatherTabs => {
+                            let windows = crate::window_registry::windows();
+                            let others: Vec<_> = windows.ids().into_iter().filter(|id| *id != window_id).collect();
+                            if others.is_empty() {
+                                continue;
+                            }
+                            tabs.set_origin(window_id);
+                            window.untile();
+                            for other in others.into_iter().filter_map(|id| windows.get(id)) {
+                                other.send(AppEvent::MergeInto(window_id));
+                            }
+                        }
+                        Action::NewTab => {
+                            let (cw, ch) = drawer.cell_size();
+                            let (w, h) = window.inner_size();
+                            let (cols, _rows) = zoom::calc_grid_size(w, h, cw, ch);
+                            let had_no_tab_bar = !tabs.show_tab_bar();
+                            // After adding a tab, tab bar will show — compute rows with tab bar
+                            let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), title_bar_height);
+                            let active_cwd = active_cwd(&tabs);
+                            match Tab::spawn_with_cwd(term_rows, cols, window.clone(), active_cwd.as_deref()) {
+                                Ok(mut tab) => {
+                                    tab.response_timer.set_enabled(response_timer_enabled);
+                                    save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
+                                    tabs.add_tab(tab);
+                                    // New tab has no copy mode state, so reset
+                                    copy_mode = CopyMode::new();
+                                    sel = Selection::default();
+                                    window.set_copy_mode(false);
+                                    preedit.clear();
+                                    window.discard_marked_text();
+                                    // Tab bar just appeared — shrink existing tabs by 1 row
+                                    if had_no_tab_bar && tabs.show_tab_bar() {
+                                        resize_all_tabs(&mut tabs, cols, term_rows);
+                                    }
+                                }
+                                Err(e) => eprintln!("Failed to spawn tab: {e}"),
+                            }
+                            do_render!();
+                        }
+                        Action::CloseTab => {
+                            let had_tab_bar = tabs.show_tab_bar();
+                            record_cwd(&tabs, window_id);
+                            tabs.close_active();
+                            if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
+                                window.close();
+                                break;
+                            }
+                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                            if had_tab_bar && !tabs.show_tab_bar() {
+                                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                            }
+                            do_render!();
+                        }
+                        Action::NextWindow => {
+                            focus_window(crate::window_registry::windows().next_after(window_id));
+                        }
+                        Action::PrevWindow => {
+                            focus_window(crate::window_registry::windows().prev_before(window_id));
+                        }
+                        Action::NextTab => {
                             change_tab!(tabs.next_tab());
                             do_render!();
-                            continue;
                         }
-                    }
-
-                    // Cmd+1~9: switch to tab by number, Cmd+Option+1~9: 창
-                    let number = match keycode {
-                        k if k == kc::ANSI_1 => Some(0),
-                        k if k == kc::ANSI_2 => Some(1),
-                        k if k == kc::ANSI_3 => Some(2),
-                        k if k == kc::ANSI_4 => Some(3),
-                        k if k == kc::ANSI_5 => Some(4),
-                        k if k == kc::ANSI_6 => Some(5),
-                        k if k == kc::ANSI_7 => Some(6),
-                        k if k == kc::ANSI_8 => Some(7),
-                        k if k == kc::ANSI_9 => Some(8),
-                        _ => None,
-                    };
-                    if let Some(idx) = number.filter(|_| modifiers.contains(Modifiers::ALT)) {
-                        let target = crate::window_registry::windows().ids().get(idx).copied();
-                        focus_window(target);
-                        continue;
-                    }
-                    if let Some(idx) = number {
-                        if idx < tabs.tab_count() {
-                            change_tab!(tabs.switch_to(idx));
+                        Action::PrevTab => {
+                            change_tab!(tabs.prev_tab());
                             do_render!();
                         }
-                        continue;
-                    }
-
-                    // Cmd+PageUp/Down: scroll one page
-                    if keycode == kc::PAGE_UP || keycode == kc::PAGE_DOWN {
-                        if let Some(tab) = tabs.active_tab() {
-                            let mut state = tab.terminal.lock_recover();
-                            let row_count = state.grid.cells().len();
-                            if keycode == kc::PAGE_UP {
-                                state.grid.scroll_up_view(row_count);
-                            } else {
-                                state.grid.scroll_down_view(row_count);
+                        Action::SelectTab(index) => {
+                            if index < tabs.tab_count() {
+                                change_tab!(tabs.switch_to(index));
+                                do_render!();
                             }
                         }
-                        render_with_scrollbar!();
-                        continue;
-                    }
-
-                    // Cmd+Home: scroll to top, Cmd+End: scroll to bottom
-                    if keycode == kc::HOME || keycode == kc::END {
-                        if let Some(tab) = tabs.active_tab() {
-                            let mut state = tab.terminal.lock_recover();
-                            if keycode == kc::HOME {
-                                let max = state.grid.scrollback_len();
-                                state.grid.scroll_up_view(max);
-                            } else {
-                                state.grid.reset_scroll();
+                        Action::SelectWindow(index) => {
+                            focus_window(crate::window_registry::windows().ids().get(index).copied());
+                        }
+                        Action::PageUp | Action::PageDown => {
+                            if let Some(tab) = tabs.active_tab() {
+                                let mut state = tab.terminal.lock_recover();
+                                let row_count = state.grid.cells().len();
+                                if action == Action::PageUp {
+                                    state.grid.scroll_up_view(row_count);
+                                } else {
+                                    state.grid.scroll_down_view(row_count);
+                                }
+                            }
+                            render_with_scrollbar!();
+                        }
+                        Action::ScrollToTop | Action::ScrollToBottom => {
+                            if let Some(tab) = tabs.active_tab() {
+                                let mut state = tab.terminal.lock_recover();
+                                if action == Action::ScrollToTop {
+                                    let max = state.grid.scrollback_len();
+                                    state.grid.scroll_up_view(max);
+                                } else {
+                                    state.grid.reset_scroll();
+                                }
+                            }
+                            render_with_scrollbar!();
+                        }
+                        Action::CopyInputLine => {
+                            if let Some(tab) = tabs.active_tab() {
+                                let state = tab.terminal.lock_recover();
+                                let (text, flash_start, flash_end) =
+                                    selection::input_line_text(&state.grid);
+                                drop(state);
+                                copy_to_clipboard(&text);
+                                copy_flash = Some((flash_start, flash_end, Instant::now()));
+                                do_render!();
+                                let w = window.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(COPY_FLASH_DURATION);
+                                    w.request_redraw();
+                                });
                             }
                         }
-                        render_with_scrollbar!();
-                        continue;
-                    }
-
-                    // Cmd+A: copy input line to clipboard
-                    if keycode == kc::ANSI_A {
-                        if let Some(tab) = tabs.active_tab() {
-                            let state = tab.terminal.lock_recover();
-                            let (text, flash_start, flash_end) =
-                                selection::input_line_text(&state.grid);
-                            drop(state);
-                            copy_to_clipboard(&text);
-                            copy_flash = Some((flash_start, flash_end, Instant::now()));
+                        Action::ToggleCopyMode => {
+                            if copy_mode.active {
+                                exit_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
+                            } else {
+                                enter_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
+                            }
                             do_render!();
-                            let w = window.clone();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(COPY_FLASH_DURATION);
-                                w.request_redraw();
-                            });
                         }
-                        continue;
-                    }
-
-                    // Cmd+Shift+C: 복사모드 진입/종료 토글
-                    if keycode == kc::ANSI_C && modifiers.contains(Modifiers::SHIFT) {
-                        if copy_mode.active {
-                            exit_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
-                        } else {
-                            enter_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
+                        Action::Copy => {
+                            copy_selection(&tabs, &sel);
                         }
-                        do_render!();
-                        continue;
-                    }
-
-                    // Cmd+C copy
-                    if keycode == kc::ANSI_C {
-                        copy_selection(&tabs, &sel);
-                        continue;
-                    }
-
-                    // Cmd+V paste
-                    if keycode == kc::ANSI_V {
-                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                            if let Ok(text) = clipboard.get_text() {
-                                if !text.is_empty() {
-                                    if let Some(tab) = tabs.active_tab_mut() {
-                                        let bp = tab.bracketed_paste.load(std::sync::atomic::Ordering::Relaxed);
-                                        if bp {
-                                            let _ = tab.pty_writer.write_all(b"\x1b[200~");
+                        Action::Paste => {
+                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                if let Ok(text) = clipboard.get_text() {
+                                    if !text.is_empty() {
+                                        if let Some(tab) = tabs.active_tab_mut() {
+                                            let bp = tab.bracketed_paste.load(std::sync::atomic::Ordering::Relaxed);
+                                            if bp {
+                                                let _ = tab.pty_writer.write_all(b"\x1b[200~");
+                                            }
+                                            let _ = tab.pty_writer.write_all(text.as_bytes());
+                                            if bp {
+                                                let _ = tab.pty_writer.write_all(b"\x1b[201~");
+                                            }
+                                            let _ = tab.pty_writer.flush();
                                         }
-                                        let _ = tab.pty_writer.write_all(text.as_bytes());
-                                        if bp {
-                                            let _ = tab.pty_writer.write_all(b"\x1b[201~");
-                                        }
-                                        let _ = tab.pty_writer.flush();
                                     }
                                 }
                             }
                         }
-                        continue;
-                    }
-
-                    // Cmd+F: 검색 모드 진입
-                    if keycode == kc::ANSI_F {
-                        if !search_mode.active {
-                            search_mode.enter();
-                            window.discard_marked_text();
+                        Action::Search => {
+                            if !search_mode.active {
+                                search_mode.enter();
+                                window.discard_marked_text();
+                            }
+                            do_render!();
                         }
-                        do_render!();
-                        continue;
-                    }
-
-                    // Cmd+= / Cmd+- (zoom)
-                    let zoom_delta = match keycode {
-                        k if k == kc::ANSI_EQUAL => Some(2.0f32),
-                        k if k == kc::ANSI_MINUS => Some(-2.0f32),
-                        _ => None,
-                    };
-                    if let Some(delta) = zoom_delta {
-                        font_size = zoom::apply_zoom(font_size, delta);
-                        drawer.set_font_size(font_size);
-                        refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
-                        // Persist the new size so the next launch keeps it
-                        config.font_size = font_size;
-                        config.save();
-                        do_render!();
-                        continue;
+                        Action::ZoomIn | Action::ZoomOut => {
+                            let delta = if action == Action::ZoomIn { 2.0 } else { -2.0 };
+                            font_size = zoom::apply_zoom(font_size, delta);
+                            drawer.set_font_size(font_size);
+                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                            // Persist the new size so the next launch keeps it
+                            config.font_size = font_size;
+                            config.save();
+                            do_render!();
+                        }
                     }
                     continue;
                 }
