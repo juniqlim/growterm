@@ -6,16 +6,16 @@
 
 ## FrameView @24,248
 - 화면 한 장에 필요한 값을 안다
-- 활성 탭에서 보이는 글자와 커서를 읽어 담는다
+- 활성 탭에서 보이는 글자와 커서로 그릴 목록을 만들어 담는다
 - 스크롤바 손잡이의 위치와 크기를 계산해 담는다
 - 탭 바에 보일 내용을 담는다
 
-협력자: TabManager, Selection, Header
+협력자: TabManager, Selection, Header, generate_with_offset
 
 ## paint @348,24
-- FrameView로 그릴 목록을 만들고 꾸며서 그리기를 시킨다
+- FrameView의 그릴 목록을 꾸며서 그리기를 시킨다
 
-협력자: FrameView, generate_with_offset, decorate, GpuDrawer
+협력자: FrameView, decorate, GpuDrawer
 
 ## generate_with_offset @348,248
 - 글자, 커서, 선택 영역, 조합 중인 글자로 그릴 목록을 만든다

@@ -507,7 +507,7 @@ pub fn run(
                 search_mode.show_on(&mut view);
                 pomodoro.show_on(&mut view);
                 view.unfocused_tint = tint_now!();
-                paint(&mut drawer, &view);
+                paint(&mut drawer, view);
             }
         }};
     }

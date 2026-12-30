@@ -1,6 +1,5 @@
 use growterm_gpu_draw::{GpuDrawer, TabBarInfo};
-use growterm_render_cmd::TerminalPalette;
-use growterm_types::{Cell, CellFlags, RenderCommand, Rgb};
+use growterm_types::{CellFlags, RenderCommand, Rgb};
 
 use crate::lock::LockRecover;
 use crate::pointer::Layout;
@@ -37,14 +36,11 @@ impl SearchBar<'_> {
 /// 화면 한 장에 필요한 값. 탭에서 읽는 것은 `new`가 채우고, 나머지는 그 값을 아는
 /// 타입이 `show_on`에서 스스로 담는다.
 pub struct FrameView<'a> {
-    cells: Vec<Vec<Cell>>,
-    palette: TerminalPalette,
+    /// 글자, 커서, 선택 영역, 조합 중인 글자. 아직 꾸미기 전이다.
+    commands: Vec<RenderCommand>,
     /// 맨 윗줄이 스크롤백까지 세어 몇 번째 줄인지.
     first_row: u32,
-    cursor: Option<(u16, u16)>,
-    preedit: Option<&'a str>,
-    preedit_cursor: Option<(u16, u16)>,
-    selection: Option<((u16, u16), (u16, u16))>,
+    rows: u16,
 
     transparent: bool,
     opacity: f32,
@@ -67,21 +63,30 @@ pub struct FrameView<'a> {
 
 impl<'a> FrameView<'a> {
     /// 활성 탭의 지금 모습. 탭이 없으면 보일 것도 없다.
-    pub fn new(layout: &Layout, selection: &Selection, preedit: &'a str) -> Option<Self> {
+    pub fn new(layout: &Layout, selection: &Selection, preedit: &str) -> Option<Self> {
         let state = layout.tabs.active_tab()?.terminal.lock_recover();
         let grid = &state.grid;
-        let cells = grid.visible_cells().into_owned();
         let scrolled = grid.scroll_offset() > 0;
         let first_row = grid.scrollback_len().saturating_sub(grid.scroll_offset());
         let total = (grid.scrollback_len() + grid.cells().len()) as f32;
         let cursor = (!scrolled).then(|| grid.cursor_pos());
+        // 글자를 복사하지 않으려고 탭을 잡고 있는 동안 그릴 목록까지 만든다.
+        let cells = grid.visible_cells();
+        let rows = cells.len() as u16;
+        let commands = growterm_render_cmd::generate_with_offset(
+            &cells,
+            cursor.filter(|_| grid.cursor_visible()),
+            (!scrolled && !preedit.is_empty()).then_some(preedit),
+            selection.screen_normalized(first_row as u32, rows),
+            0,
+            state.palette,
+            None,
+            cursor,
+        );
         let mut view = Self {
-            palette: state.palette,
+            commands,
             first_row: first_row as u32,
-            cursor: cursor.filter(|_| grid.cursor_visible()),
-            preedit: (!scrolled && !preedit.is_empty()).then_some(preedit),
-            preedit_cursor: cursor,
-            selection: selection.screen_normalized(first_row as u32, cells.len() as u16),
+            rows,
             transparent: layout.header.transparent(),
             opacity: layout.header.opacity(),
             title_height: layout.header.covering_height(),
@@ -89,7 +94,6 @@ impl<'a> FrameView<'a> {
             thumb: (grid.scrollback_len() > 0)
                 .then(|| (first_row as f32 / total, grid.cells().len() as f32 / total)),
             scrollbar_shown: false,
-            cells,
             tab_bar: None,
             underlined: &[],
             flashing_rows: None,
@@ -122,18 +126,9 @@ impl<'a> FrameView<'a> {
         self.thumb.filter(|_| self.scrollbar_shown)
     }
 
-    /// 꾸미기까지 마친 그릴 목록.
-    fn commands(&self) -> Vec<RenderCommand> {
-        let mut commands = growterm_render_cmd::generate_with_offset(
-            &self.cells,
-            self.cursor,
-            self.preedit,
-            self.selection,
-            0,
-            self.palette,
-            None,
-            self.preedit_cursor,
-        );
+    /// 그릴 목록을 꾸며서 꺼낸다. 한 번 꺼내면 비므로 한 장에 한 번만 부른다.
+    fn take_commands(&mut self) -> Vec<RenderCommand> {
+        let mut commands = std::mem::take(&mut self.commands);
         decorate(&mut commands, self);
         commands
     }
@@ -142,7 +137,7 @@ impl<'a> FrameView<'a> {
     fn restyle(&self, commands: &mut [RenderCommand], range: Range, style: impl Fn(&mut RenderCommand)) {
         let (abs_row, start, end) = range;
         let Some(row) = abs_row.checked_sub(self.first_row) else { return };
-        if row >= self.cells.len() as u32 {
+        if row >= self.rows as u32 {
             return;
         }
         for cmd in commands {
@@ -170,7 +165,7 @@ fn decorate(commands: &mut [RenderCommand], view: &FrameView) {
         view.restyle(commands, range, |cmd| (cmd.fg, cmd.bg) = (WHITE, CURRENT_MATCH_BG));
     }
     if let Some(bar) = &view.search_bar {
-        write_search_bar(commands, view.cells.len().saturating_sub(1) as u16, &bar.text());
+        write_search_bar(commands, view.rows.saturating_sub(1), &bar.text());
     }
 }
 
@@ -188,9 +183,10 @@ fn write_search_bar(commands: &mut [RenderCommand], row: u16, text: &str) {
 }
 
 /// 화면 한 장을 그린다.
-pub fn paint(drawer: &mut GpuDrawer, view: &FrameView) {
+pub fn paint(drawer: &mut GpuDrawer, mut view: FrameView) {
+    let commands = view.take_commands();
     drawer.draw(
-        &view.commands(),
+        &commands,
         view.scrollbar(),
         view.tab_bar.as_ref(),
         view.is_break,
@@ -209,6 +205,7 @@ pub(crate) mod tests {
     use crate::header::Header;
     use crate::tab::tests::dummy_tab;
     use crate::tab::TabManager;
+    use growterm_render_cmd::TerminalPalette;
 
     const TAB_BAR_H: f32 = 30.0;
 
@@ -256,22 +253,27 @@ pub(crate) mod tests {
 
     #[test]
     fn the_cursor_shows_only_when_the_program_wants_it() {
-        assert_eq!(view(&tabs_showing(1, b"ab"), "").cursor, Some((0, 2)));
-        assert_eq!(view(&tabs_showing(1, b"ab\x1b[?25l"), "").cursor, None);
+        let colors_at_cursor = |output: &[u8]| {
+            let commands = view(&tabs_showing(1, output), "").take_commands();
+            let cursor = at(&commands, 0, 2);
+            (cursor.fg, cursor.bg)
+        };
+        let TerminalPalette { default_fg, default_bg } = TerminalPalette::DEFAULT;
+        assert_eq!(colors_at_cursor(b"ab"), (default_bg, default_fg));
+        assert_eq!(colors_at_cursor(b"ab\x1b[?25l"), (default_fg, default_bg));
     }
 
     #[test]
     fn scrolling_back_hides_the_cursor_and_the_text_being_composed() {
         let tabs = tabs_showing(1, &hundred_lines());
-        let bottom = view(&tabs, "한");
-        assert_eq!(bottom.preedit, Some("한"));
-        assert_eq!(bottom.preedit_cursor, Some((23, 2)));
+        let bottom = view(&tabs, "한").take_commands();
+        assert!(bottom.iter().any(|c| c.character == '한' && (c.row, c.col) == (23, 2)));
 
         tabs.active_tab().unwrap().terminal.lock_recover().grid.set_scroll_offset(10);
-        let back = view(&tabs, "한");
-        assert_eq!((back.cursor, back.preedit, back.preedit_cursor), (None, None, None));
-        assert_eq!(back.first_row, 66);
-        assert_eq!(row_text(&back.commands(), 0), "66");
+        let back = view(&tabs, "한").take_commands();
+        assert_eq!(row_text(&back, 0), "66");
+        assert_eq!(row_text(&back, 23), "89");
+        assert!(back.iter().all(|c| c.bg == TerminalPalette::DEFAULT.default_bg));
     }
 
     #[test]
@@ -310,7 +312,7 @@ pub(crate) mod tests {
         let mut view = view(&tabs, "");
         // 화면 밖에 있는 줄은 건너뛴다.
         view.underlined = &[(78, 0, 1), (75, 0, 2), (100, 0, 2)];
-        let commands = view.commands();
+        let commands = view.take_commands();
         let underlined: Vec<_> = commands
             .iter()
             .filter(|c| c.flags.contains(CellFlags::UNDERLINE))
@@ -322,10 +324,10 @@ pub(crate) mod tests {
     #[test]
     fn copied_rows_swap_their_colors() {
         let tabs = tabs_showing(1, b"a\r\nb\r\nc\r\nd");
+        let plain = view(&tabs, "").take_commands();
         let mut view = view(&tabs, "");
-        let plain = view.commands();
         view.flashing_rows = Some((1, 2));
-        let flashing = view.commands();
+        let flashing = view.take_commands();
         for row in 0..4 {
             let (before, after) = (at(&plain, row, 0), at(&flashing, row, 0));
             if row == 1 || row == 2 {
@@ -342,7 +344,7 @@ pub(crate) mod tests {
         let mut view = view(&tabs, "");
         view.search_matches = vec![(0, 0, 3), (0, 4, 7)];
         view.current_match = Some((0, 4, 7));
-        let commands = view.commands();
+        let commands = view.take_commands();
         assert_eq!(at(&commands, 0, 2).bg, MATCH_BG);
         assert_eq!(at(&commands, 0, 4).bg, CURRENT_MATCH_BG);
         assert_eq!(at(&commands, 0, 6).fg, WHITE);
@@ -356,20 +358,20 @@ pub(crate) mod tests {
         let mut view = view(&tabs, "");
         view.flashing_rows = Some((0, 0));
         view.search_matches = vec![(0, 0, 3)];
-        assert_eq!(at(&view.commands(), 0, 0).bg, MATCH_BG);
+        assert_eq!(at(&view.take_commands(), 0, 0).bg, MATCH_BG);
     }
 
     #[test]
     fn the_search_bar_takes_the_last_row() {
         let tabs = tabs_showing(1, &hundred_lines());
-        let mut view = view(&tabs, "");
         for (query, count, current, shown) in [
             ("", 0, 0, "/"),
             ("foo", 0, 0, "/foo [no match]"),
             ("foo", 5, 1, "/foo [2/5]"),
         ] {
+            let mut view = view(&tabs, "");
             view.search_bar = Some(SearchBar { query, count, current });
-            let commands = view.commands();
+            let commands = view.take_commands();
             assert_eq!(row_text(&commands, 23), shown);
             assert_eq!(row_text(&commands, 22), "98");
             assert_eq!(at(&commands, 23, 0).fg, WHITE);
