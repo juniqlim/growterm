@@ -3,6 +3,7 @@
 //!
 //! 한글 IME 활성 시에도 keycode 기반으로 동작해야 한다.
 //! Cmd+Q는 메뉴(terminate:)로 넘겨야 하므로 가로채지 않아야 한다.
+//! 메뉴에 표시되는 다른 단축키는 앱이 설정에 따라 처리하므로 앱으로 와야 한다.
 
 
 #[cfg(target_os = "macos")]
@@ -23,6 +24,8 @@ mod imp {
         test_cmd_v_korean_ime(mtm);
         test_cmd_q_not_intercepted_english(mtm);
         test_cmd_q_not_intercepted_korean_ime(mtm);
+        test_menu_shortcuts_reach_the_app(mtm);
+        test_held_cmd_key_is_a_repeat(mtm);
         test_key_down_repeat_is_reported(mtm);
         test_key_up_is_reported(mtm);
 
@@ -75,6 +78,31 @@ mod imp {
         let handled = send_perform_key_equivalent(&view, &event);
         assert!(!handled, "Cmd+Q (korean IME) should NOT be handled");
         println!("  PASS: Cmd+Q (korean IME) not intercepted");
+    }
+
+    /// Cmd+P, Cmd+R, Cmd+Shift+R → 메뉴가 아니라 앱으로 전달
+    fn test_menu_shortcuts_reach_the_app(mtm: MainThreadMarker) {
+        let cmd = NSEventModifierFlags::Command;
+        for (keycode, chars, flags) in [(0x23, "p", cmd), (0x0F, "r", cmd), (0x0F, "R", cmd | NSEventModifierFlags::Shift)] {
+            let (view, rx) = setup_view(mtm);
+            assert!(send_perform_key_equivalent(&view, &create_key_event(keycode, chars, flags)));
+            let app_event = rx.try_recv().expect("should receive KeyInput");
+            assert_key_input(&app_event, keycode, growterm_macos::Modifiers::SUPER);
+        }
+        println!("  PASS: menu shortcuts reach the app");
+    }
+
+    fn test_held_cmd_key_is_a_repeat(mtm: MainThreadMarker) {
+        let (view, rx) = setup_view(mtm);
+        let event = create_key_event_with_type(NSEventType::KeyDown, 0x23, "p", NSEventModifierFlags::Command, true);
+        assert!(send_perform_key_equivalent(&view, &event));
+        match rx.try_recv().expect("should receive KeyInput") {
+            growterm_macos::AppEvent::KeyInput { event_type, .. } => {
+                assert_eq!(event_type, growterm_macos::KeyEventType::Repeat);
+            }
+            other => panic!("expected KeyInput, got {:?}", other),
+        }
+        println!("  PASS: held Cmd key is a repeat");
     }
 
     // --- helpers ---

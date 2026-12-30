@@ -71,6 +71,8 @@ pub struct TabManager {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    /// Shown before the number of the first nine tabs.
+    shortcut_hint: String,
 }
 
 /// Info passed to the renderer for drawing the tab bar.
@@ -80,7 +82,7 @@ pub struct TabBarInfo {
 }
 
 /// Tab label: the switch-shortcut hint for tabs 1-9, plus the response timer.
-/// `prefix` comes from the platform layer, which owns the key convention.
+/// `prefix` is the modifiers that switch to a tab, or empty without a shortcut.
 fn tab_title(index: usize, prefix: &str, timer_text: Option<&str>) -> String {
     let num = index + 1;
     let label = if num <= 9 {
@@ -182,6 +184,7 @@ impl TabManager {
             tabs: Vec::new(),
             active: 0,
             next_id: 0,
+            shortcut_hint: String::new(),
         }
     }
 
@@ -399,6 +402,10 @@ impl TabManager {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
+    pub fn set_shortcut_hint(&mut self, hint: String) {
+        self.shortcut_hint = hint;
+    }
+
     pub fn tab_bar_info(&self) -> TabBarInfo {
         TabBarInfo {
             titles: self
@@ -408,7 +415,7 @@ impl TabManager {
                 .map(|(idx, tab)| {
                     tab_title(
                         idx,
-                        crate::platform::TAB_SHORTCUT_PREFIX,
+                        &self.shortcut_hint,
                         tab.response_timer.display_text().as_deref(),
                     )
                 })
@@ -1553,14 +1560,13 @@ mod tests {
         mgr.add_tab(dummy_tab());
         mgr.add_tab(dummy_tab());
 
+        mgr.set_shortcut_hint("⌘".into());
+
         let info = mgr.tab_bar_info();
-        let p = crate::platform::TAB_SHORTCUT_PREFIX;
-        assert_eq!(info.titles, vec![format!("{p}1"), format!("{p}2")]);
+        assert_eq!(info.titles, ["⌘1", "⌘2"]);
         assert_eq!(info.active_index, 1);
     }
 
-    // The shortcut prefix differs per platform, so tab_title takes it as an
-    // argument. Both platforms' labels are then verified on any machine.
     #[test]
     fn tab_title_prefixes_first_nine_tabs() {
         assert_eq!(tab_title(0, "⌘", None), "⌘1");

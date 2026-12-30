@@ -82,16 +82,13 @@ define_class! {
         fn perform_key_equivalent(&self, event: &NSEvent) -> objc2::runtime::Bool {
             let flags = event.modifierFlags();
             if flags.contains(NSEventModifierFlags::Command) {
-                // Cmd+Q, Cmd+P, Cmd+Shift+R은 메뉴로 처리
-                let kc = event.keyCode();
-                let has_shift = flags.contains(NSEventModifierFlags::Shift);
-                if kc == crate::key_convert::keycode::ANSI_Q
-                    || kc == crate::key_convert::keycode::ANSI_P
-                    || (kc == crate::key_convert::keycode::ANSI_R && has_shift)
-                {
+                // Cmd+Q만 메뉴로 처리한다. 나머지는 앱이 설정된 단축키를 찾아 실행한다.
+                let is_quit = event.keyCode() == crate::key_convert::keycode::ANSI_Q
+                    && convert_modifier_flags(flags) == Modifiers::SUPER;
+                if is_quit {
                     return objc2::runtime::Bool::NO;
                 }
-                self.dispatch_key_event(event, KeyEventType::Press);
+                self.dispatch_key_event(event, key_event_type(event));
                 return objc2::runtime::Bool::YES;
             }
             objc2::runtime::Bool::NO

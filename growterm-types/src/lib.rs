@@ -1,5 +1,6 @@
 pub mod event;
 pub mod key_convert;
+pub mod shortcut;
 
 use bitflags::bitflags;
 

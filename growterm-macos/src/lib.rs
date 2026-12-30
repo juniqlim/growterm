@@ -13,11 +13,8 @@ pub use growterm_types::key_convert::{self, convert_key};
 pub use growterm_types::KeyEventType;
 pub use window::MacWindow;
 
-/// Tabs are switched with Cmd+1~9 here, so labels hint Cmd.
-pub const TAB_SHORTCUT_PREFIX: &str = "⌘";
-
-/// Windows are switched with Cmd+Option+1~9; titles show the number.
-pub const WINDOW_SHORTCUT_PREFIX: Option<&str> = Some("⌥⌘");
+/// Shortcuts come from the settings here, and the hints follow them.
+pub const FIXED_SHORTCUT_HINTS: Option<(&str, Option<&str>)> = None;
 
 /// The desktop's URL handler.
 pub const URL_OPENER: &str = "open";
@@ -135,68 +132,22 @@ fn setup_main_menu(app: &NSApplication) {
 
         let view_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
         view_menu.setAutoenablesItems(false);
-        let pomodoro_title = NSString::from_str("Pomodoro Timer");
-        let pomodoro_key = NSString::from_str("p");
-        let pomodoro_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &pomodoro_title,
-            Some(objc2::sel!(togglePomodoro:)),
-            &pomodoro_key,
-        );
-        view_menu.addItem(&pomodoro_item);
-
-        let reset_pomodoro_title = NSString::from_str("Reset Pomodoro");
-        let reset_pomodoro_key = NSString::from_str("");
-        let reset_pomodoro_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &reset_pomodoro_title,
-            Some(objc2::sel!(resetPomodoro:)),
-            &reset_pomodoro_key,
-        );
-        view_menu.addItem(&reset_pomodoro_item);
-
-        let response_timer_title = NSString::from_str("Response Timer");
-        let response_timer_key = NSString::from_str("r");
-        let response_timer_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &response_timer_title,
-            Some(objc2::sel!(toggleResponseTimer:)),
-            &response_timer_key,
-        );
-        view_menu.addItem(&response_timer_item);
-
-        let coaching_title = NSString::from_str("AI Coaching");
-        let coaching_key = NSString::from_str("");
-        let coaching_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &coaching_title,
-            Some(objc2::sel!(toggleCoaching:)),
-            &coaching_key,
-        );
-        view_menu.addItem(&coaching_item);
-
-        let transparent_tab_title = NSString::from_str("Transparent Mode");
-        let transparent_tab_key = NSString::from_str("");
-        let transparent_tab_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &transparent_tab_title,
-            Some(objc2::sel!(toggleTransparentTabBar:)),
-            &transparent_tab_key,
-        );
-        view_menu.addItem(&transparent_tab_item);
-
-        let separator = NSMenuItem::separatorItem(mtm);
-        view_menu.addItem(&separator);
-
-        let reload_title = NSString::from_str("Reload Config");
-        let reload_key = NSString::from_str("R");
-        let reload_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &reload_title,
-            Some(objc2::sel!(reloadConfig:)),
-            &reload_key,
-        );
-        view_menu.addItem(&reload_item);
+        // 단축키 표시는 앱이 설정을 읽은 뒤 `set_menu_shortcut`으로 채운다.
+        let add = |title: &str, action| {
+            view_menu.addItem(&NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(""),
+            ));
+        };
+        add("Pomodoro Timer", objc2::sel!(togglePomodoro:));
+        add("Reset Pomodoro", objc2::sel!(resetPomodoro:));
+        add("Response Timer", objc2::sel!(toggleResponseTimer:));
+        add("AI Coaching", objc2::sel!(toggleCoaching:));
+        add("Transparent Mode", objc2::sel!(toggleTransparentTabBar:));
+        view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add("Reload Config", objc2::sel!(reloadConfig:));
         view_menu_item.setSubmenu(Some(&view_menu));
 
         app.setMainMenu(Some(&menubar));

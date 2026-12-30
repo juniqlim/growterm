@@ -49,6 +49,8 @@ pub enum AppEvent {
     TabsReceived,
     /// 설정 파일 리로드
     ReloadConfig,
+    /// 다른 창이 설정을 리로드했으니 이 창도 다시 읽으라는 요청
+    ConfigReloaded,
 }
 
 bitflags::bitflags! {

@@ -53,7 +53,8 @@ A terminal app that grows — GPU-accelerated terminal emulator written in Rust 
 | Cmd+R | Toggle response timer |
 | Cmd+Shift+R | Reload config |
 
-AI Coaching, Transparent Mode, and Reset Pomodoro have no key of their own — use the View menu.
+AI Coaching, Transparent Mode, and Reset Pomodoro have no key of their own — use
+the View menu, or give them one. All of these can be changed: see [Shortcuts](#shortcuts-macos).
 
 ### On Linux
 
@@ -132,6 +133,52 @@ exit = ["q", "Escape", "`"]
 ```
 
 Legacy individual config files (`pomodoro_enabled`, etc.) are automatically migrated to `config.toml` on first load.
+
+### Shortcuts (macOS)
+
+Write only the shortcuts you want to change; these are the defaults. Press
+Cmd+Shift+R afterwards — every window, the tab labels, and the View menu follow.
+
+```toml
+[shortcuts]
+new_window = "cmd+n"
+detach_tab = "cmd+shift+n"
+split_tabs = "cmd+shift+d"
+gather_tabs = "cmd+shift+m"
+new_tab = "cmd+t"
+close_tab = "cmd+w"
+next_window = "cmd+`"
+prev_window = "cmd+shift+`"
+next_tab = "cmd+shift+]"
+prev_tab = "cmd+shift+["
+select_tab = "cmd"                            # held with 1–9
+select_window = "cmd+option"                  # held with 1–9
+page_up = "cmd+pageup"
+page_down = "cmd+pagedown"
+scroll_to_top = "cmd+home"
+scroll_to_bottom = "cmd+end"
+copy_input_line = "cmd+a"
+copy_mode = "cmd+shift+c"
+copy = "cmd+c"
+paste = "cmd+v"
+search = "cmd+f"
+zoom_in = "cmd+="
+zoom_out = "cmd+-"
+pomodoro = "cmd+p"
+reset_pomodoro = ""                           # no shortcut
+response_timer = "cmd+r"
+coaching = ""
+transparent_mode = ""
+reload_config = "cmd+shift+r"
+```
+
+- Modifiers are `cmd`, `shift`, `ctrl` and `option`. Every shortcut needs `cmd`; keys without it belong to the shell.
+- Keys are letters, digits, symbols, or `escape`, `return`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`. 1–9 are kept for `select_tab` and `select_window`.
+- `""` turns a shortcut off.
+- An entry that cannot be used keeps its default, and the window title says why.
+- Keys macOS takes for itself, such as Cmd+Shift+3/4/5 (screenshots), never reach growTerm. Cmd+Q always quits.
+
+The Linux shortcuts are fixed.
 
 ### Coaching
 

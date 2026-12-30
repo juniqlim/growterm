@@ -1,10 +1,11 @@
-//! View 메뉴의 체크와 활성 표시가 이름이 같은 항목에 찍히는지 검증한다.
+//! View 메뉴의 체크, 활성, 단축키 표시가 이름이 같은 항목에 찍히는지 검증한다.
 
 #[cfg(target_os = "macos")]
 mod imp {
     use growterm_macos::MacWindow;
+    use growterm_types::shortcut::{Chord, MenuItem};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventModifierFlags, NSMenu};
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -51,6 +52,19 @@ mod imp {
         window.set_coaching_menu_enabled(false);
         drain_main_queue();
         assert_eq!(titles(&view_menu, |i| !i.isEnabled()), ["AI Coaching"]);
+
+        window.set_menu_shortcut(MenuItem::ReloadConfig, Chord::parse("cmd+shift+r").ok());
+        drain_main_queue();
+        assert_eq!(titles(&view_menu, |i| !i.keyEquivalent().is_empty()), ["Reload Config"]);
+        let reload = view_menu.itemWithTitle(&objc2_foundation::NSString::from_str("Reload Config")).unwrap();
+        assert_eq!(reload.keyEquivalent().to_string(), "r");
+        assert_eq!(
+            reload.keyEquivalentModifierMask(),
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift
+        );
+        window.set_menu_shortcut(MenuItem::ReloadConfig, None);
+        drain_main_queue();
+        assert!(reload.keyEquivalent().is_empty(), "the shortcut stays in the menu");
         println!("PASS: view menu marks land on their own items");
     }
 }

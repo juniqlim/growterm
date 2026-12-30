@@ -61,33 +61,107 @@ pub mod keycode {
     pub const ANSI_Y: u16 = 0x10;
     pub const ANSI_R: u16 = 0x0F;
     pub const ANSI_GRAVE: u16 = 0x32; // ` (backtick / ₩)
+    pub const ANSI_B: u16 = 0x0B;
+    pub const ANSI_E: u16 = 0x0E;
+    pub const ANSI_G: u16 = 0x05;
+    pub const ANSI_I: u16 = 0x22;
+    pub const ANSI_S: u16 = 0x01;
+    pub const ANSI_X: u16 = 0x07;
+    pub const ANSI_Z: u16 = 0x06;
+    pub const ANSI_0: u16 = 0x1D;
+    pub const ANSI_SEMICOLON: u16 = 0x29;
+    pub const ANSI_QUOTE: u16 = 0x27;
+    pub const ANSI_COMMA: u16 = 0x2B;
+    pub const ANSI_PERIOD: u16 = 0x2F;
+    pub const ANSI_SLASH: u16 = 0x2C;
+    pub const ANSI_BACKSLASH: u16 = 0x2A;
 }
 
-/// 문자열 → macOS keycode 변환 (복사모드 키 설정용)
-pub fn char_to_keycode(s: &str) -> Option<u16> {
-    match s {
-        "a" => Some(keycode::ANSI_A),
-        "c" => Some(keycode::ANSI_C),
-        "d" => Some(keycode::ANSI_D),
-        "h" => Some(keycode::ANSI_H),
-        "j" => Some(keycode::ANSI_J),
-        "k" => Some(keycode::ANSI_K),
-        "l" => Some(keycode::ANSI_L),
-        "m" => Some(keycode::ANSI_M),
-        "n" => Some(keycode::ANSI_N),
-        "o" => Some(keycode::ANSI_O),
-        "p" => Some(keycode::ANSI_P),
-        "q" => Some(keycode::ANSI_Q),
-        "r" => Some(keycode::ANSI_R),
-        "t" => Some(keycode::ANSI_T),
-        "u" => Some(keycode::ANSI_U),
-        "v" => Some(keycode::ANSI_V),
-        "w" => Some(keycode::ANSI_W),
-        "y" => Some(keycode::ANSI_Y),
-        "Escape" => Some(keycode::ESCAPE),
-        "`" => Some(keycode::ANSI_GRAVE),
-        _ => None,
-    }
+/// 설정 파일에 쓰는 키 이름. 글자는 US 자판의 자리를 가리킨다.
+const KEY_NAMES: &[(&str, u16)] = &[
+    ("a", keycode::ANSI_A),
+    ("b", keycode::ANSI_B),
+    ("c", keycode::ANSI_C),
+    ("d", keycode::ANSI_D),
+    ("e", keycode::ANSI_E),
+    ("f", keycode::ANSI_F),
+    ("g", keycode::ANSI_G),
+    ("h", keycode::ANSI_H),
+    ("i", keycode::ANSI_I),
+    ("j", keycode::ANSI_J),
+    ("k", keycode::ANSI_K),
+    ("l", keycode::ANSI_L),
+    ("m", keycode::ANSI_M),
+    ("n", keycode::ANSI_N),
+    ("o", keycode::ANSI_O),
+    ("p", keycode::ANSI_P),
+    ("q", keycode::ANSI_Q),
+    ("r", keycode::ANSI_R),
+    ("s", keycode::ANSI_S),
+    ("t", keycode::ANSI_T),
+    ("u", keycode::ANSI_U),
+    ("v", keycode::ANSI_V),
+    ("w", keycode::ANSI_W),
+    ("x", keycode::ANSI_X),
+    ("y", keycode::ANSI_Y),
+    ("z", keycode::ANSI_Z),
+    ("1", keycode::ANSI_1),
+    ("2", keycode::ANSI_2),
+    ("3", keycode::ANSI_3),
+    ("4", keycode::ANSI_4),
+    ("5", keycode::ANSI_5),
+    ("6", keycode::ANSI_6),
+    ("7", keycode::ANSI_7),
+    ("8", keycode::ANSI_8),
+    ("9", keycode::ANSI_9),
+    ("0", keycode::ANSI_0),
+    ("`", keycode::ANSI_GRAVE),
+    ("-", keycode::ANSI_MINUS),
+    ("=", keycode::ANSI_EQUAL),
+    ("[", keycode::ANSI_LEFT_BRACKET),
+    ("]", keycode::ANSI_RIGHT_BRACKET),
+    (";", keycode::ANSI_SEMICOLON),
+    ("'", keycode::ANSI_QUOTE),
+    (",", keycode::ANSI_COMMA),
+    (".", keycode::ANSI_PERIOD),
+    ("/", keycode::ANSI_SLASH),
+    ("\\", keycode::ANSI_BACKSLASH),
+    ("escape", keycode::ESCAPE),
+    ("return", keycode::RETURN),
+    ("tab", keycode::TAB),
+    ("space", keycode::SPACE),
+    ("backspace", keycode::DELETE),
+    ("delete", keycode::FORWARD_DELETE),
+    ("up", keycode::UP_ARROW),
+    ("down", keycode::DOWN_ARROW),
+    ("left", keycode::LEFT_ARROW),
+    ("right", keycode::RIGHT_ARROW),
+    ("home", keycode::HOME),
+    ("end", keycode::END),
+    ("pageup", keycode::PAGE_UP),
+    ("pagedown", keycode::PAGE_DOWN),
+    ("f1", keycode::F1),
+    ("f2", keycode::F2),
+    ("f3", keycode::F3),
+    ("f4", keycode::F4),
+    ("f5", keycode::F5),
+    ("f6", keycode::F6),
+    ("f7", keycode::F7),
+    ("f8", keycode::F8),
+    ("f9", keycode::F9),
+    ("f10", keycode::F10),
+    ("f11", keycode::F11),
+    ("f12", keycode::F12),
+];
+
+/// 키 이름 → keycode. 대소문자는 가리지 않는다.
+pub fn char_to_keycode(name: &str) -> Option<u16> {
+    KEY_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, keycode)| *keycode)
+}
+
+/// keycode → 키 이름
+pub fn key_name(keycode: u16) -> Option<&'static str> {
+    KEY_NAMES.iter().find(|(_, k)| *k == keycode).map(|(name, _)| *name)
 }
 
 /// macOS keycode + characters → crate::KeyEvent 변환
@@ -158,35 +232,8 @@ fn is_hangul(c: char) -> bool {
 
 /// 키 자리에 해당하는 영문 소문자 (US 자판 기준)
 fn ansi_letter(keycode: u16) -> Option<char> {
-    Some(match keycode {
-        0x00 => 'a',
-        0x0B => 'b',
-        0x08 => 'c',
-        0x02 => 'd',
-        0x0E => 'e',
-        0x03 => 'f',
-        0x05 => 'g',
-        0x04 => 'h',
-        0x22 => 'i',
-        0x26 => 'j',
-        0x28 => 'k',
-        0x25 => 'l',
-        0x2E => 'm',
-        0x2D => 'n',
-        0x1F => 'o',
-        0x23 => 'p',
-        0x0C => 'q',
-        0x0F => 'r',
-        0x01 => 's',
-        0x11 => 't',
-        0x20 => 'u',
-        0x09 => 'v',
-        0x0D => 'w',
-        0x07 => 'x',
-        0x10 => 'y',
-        0x06 => 'z',
-        _ => return None,
-    })
+    let mut name = key_name(keycode)?.chars();
+    name.next().filter(|c| c.is_ascii_lowercase() && name.next().is_none())
 }
 
 fn convert_modifiers(modifiers: Modifiers) -> crate::Modifiers {
@@ -407,7 +454,15 @@ mod tests {
 
     #[test]
     fn char_to_keycode_unknown() {
-        assert_eq!(char_to_keycode("z"), None);
-        assert_eq!(char_to_keycode("F1"), None);
+        assert_eq!(char_to_keycode("F13"), None);
+        assert_eq!(char_to_keycode(""), None);
+    }
+
+    #[test]
+    fn every_key_has_one_name_and_one_place() {
+        for (name, keycode) in KEY_NAMES {
+            assert_eq!(char_to_keycode(name), Some(*keycode));
+            assert_eq!(key_name(*keycode), Some(*name));
+        }
     }
 }

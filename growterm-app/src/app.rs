@@ -46,7 +46,8 @@ use crate::copy_mode::CopyMode;
 use crate::pomodoro::{Pomodoro, TickResult};
 use crate::search_mode::SearchMode;
 use crate::selection::{self, Selection};
-use crate::shortcuts::{self, Action};
+use crate::shortcuts::{Action, Keymap};
+use growterm_types::shortcut::MenuItem;
 use crate::tab::{Tab, TabManager};
 use crate::url;
 use crate::zoom;
@@ -449,6 +450,10 @@ pub fn run(
     }
     let mut copy_mode = CopyMode::new();
     let mut copy_mode_action_map = config.copy_mode_keys.build_action_map();
+    let mut keymap = Keymap::load(&config.shortcuts);
+    show_shortcuts(&keymap, &window, &mut tabs);
+    // 설정 파일을 읽지 못한 이유. 고칠 때까지 제목에 띄운다.
+    let mut config_error: Option<String> = None;
     let mut search_mode = SearchMode::new();
     let mut pomodoro = Pomodoro::new(config.pomodoro_work_seconds, config.pomodoro_break_seconds);
     if config.pomodoro {
@@ -529,7 +534,7 @@ pub fn run(
     macro_rules! update_title {
         () => {
             if let Some(title) =
-                maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
+                maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id, &keymap, config_error.as_deref()))
             {
                 window.set_title(&title);
             }
@@ -598,6 +603,7 @@ pub fn run(
                 (screen_to_abs_row(&tabs, row), col)
             }};
         }
+        let asked_here = matches!(event, AppEvent::ReloadConfig);
         match event {
             AppEvent::TextCommit(text) => {
                 preedit.clear();
@@ -637,7 +643,7 @@ pub fn run(
                 if modifiers.contains(Modifiers::SUPER)
                     && event_type != growterm_types::KeyEventType::Release
                 {
-                    let Some(action) = shortcuts::action_for(keycode, modifiers, event_type) else {
+                    let Some(action) = keymap.action_for(keycode, modifiers, event_type) else {
                         continue;
                     };
                     match action {
@@ -848,6 +854,15 @@ pub fn run(
                             config.save();
                             do_render!();
                         }
+                        // 메뉴에도 있는 동작은 메뉴가 보내는 이벤트로 이어서 처리한다.
+                        Action::TogglePomodoro => deferred = Some(AppEvent::TogglePomodoro),
+                        Action::ResetPomodoro => deferred = Some(AppEvent::ResetPomodoro),
+                        Action::ToggleResponseTimer => deferred = Some(AppEvent::ToggleResponseTimer),
+                        // 메뉴에서도 뽀모도로가 꺼져 있으면 고를 수 없다.
+                        Action::ToggleCoaching if !config.pomodoro => {}
+                        Action::ToggleCoaching => deferred = Some(AppEvent::ToggleCoaching),
+                        Action::ToggleTransparentMode => deferred = Some(AppEvent::ToggleTransparentTabBar),
+                        Action::ReloadConfig => deferred = Some(AppEvent::ReloadConfig),
                     }
                     continue;
                 }
@@ -1475,8 +1490,27 @@ pub fn run(
                 refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                 do_render!();
             }
-            AppEvent::ReloadConfig => {
-                let new_config = crate::config::Config::load();
+            AppEvent::ReloadConfig | AppEvent::ConfigReloaded => {
+                // 메뉴와 창 번호는 창들이 함께 쓰므로 모든 창이 같은 설정이어야 한다.
+                if asked_here {
+                    let windows = crate::window_registry::windows();
+                    for id in windows.ids().into_iter().filter(|id| *id != window_id) {
+                        if let Some(other) = windows.get(id) {
+                            other.send(AppEvent::ConfigReloaded);
+                        }
+                    }
+                }
+                let new_config = match crate::config::Config::reload() {
+                    Ok(new_config) => new_config,
+                    Err(problem) => {
+                        config_error = Some(problem);
+                        update_title!();
+                        continue;
+                    }
+                };
+                config_error = None;
+                keymap = Keymap::load(&new_config.shortcuts);
+                show_shortcuts(&keymap, &window, &mut tabs);
                 // Apply font changes
                 if new_config.font_family != config.font_family || new_config.font_size != config.font_size {
                     font_size = new_config.font_size;
@@ -1525,6 +1559,8 @@ pub fn run(
                 header_opacity = new_config.header_opacity;
                 copy_mode_action_map = new_config.copy_mode_keys.build_action_map();
                 config = new_config;
+                update_title!();
+                window.request_redraw();
             }
             AppEvent::CloseRequested => {
                 // 이 창만 닫고 run 루프를 종료한다. 루프 탈출 시 TabManager 등이
@@ -1708,6 +1744,30 @@ fn ime_cursor_rect_pixels(
     Some((col as f32 * cell_w, y_offset + row as f32 * cell_h, cell_w, cell_h))
 }
 
+/// 설정에 잘못된 곳이 있으면 제목 앞에 알린다. 파일을 못 읽은 것이 먼저다.
+fn with_config_problem(title: String, config: Option<&str>, shortcuts: Option<&str>) -> String {
+    match (config, shortcuts) {
+        (Some(problem), _) => format!("⚠ config.toml {problem} | {title}"),
+        (None, Some(problem)) => format!("⚠ shortcuts: {problem} | {title}"),
+        (None, None) => title,
+    }
+}
+
+/// Show the shortcuts on the tabs and in the menu.
+fn show_shortcuts(keymap: &Keymap, window: &MacWindow, tabs: &mut TabManager) {
+    tabs.set_shortcut_hint(keymap.tab_hint());
+    for (item, action) in [
+        (MenuItem::Pomodoro, Action::TogglePomodoro),
+        (MenuItem::ResetPomodoro, Action::ResetPomodoro),
+        (MenuItem::ResponseTimer, Action::ToggleResponseTimer),
+        (MenuItem::Coaching, Action::ToggleCoaching),
+        (MenuItem::TransparentMode, Action::ToggleTransparentMode),
+        (MenuItem::ReloadConfig, Action::ReloadConfig),
+    ] {
+        window.set_menu_shortcut(item, keymap.chord_of(action));
+    }
+}
+
 /// 창이 여럿이면 제목 앞에 그 창으로 가는 단축키를 붙인다. `ids`는 창 번호 순서다.
 fn with_window_number(
     title: String,
@@ -1723,7 +1783,13 @@ fn with_window_number(
     }
 }
 
-fn build_title(pomodoro: &Pomodoro, tabs: &TabManager, window_id: crate::window_registry::WindowId) -> String {
+fn build_title(
+    pomodoro: &Pomodoro,
+    tabs: &TabManager,
+    window_id: crate::window_registry::WindowId,
+    keymap: &Keymap,
+    config_error: Option<&str>,
+) -> String {
     use std::time::Duration;
     let mut total_sum = Duration::ZERO;
     let mut total_count = 0u32;
@@ -1748,7 +1814,8 @@ fn build_title(pomodoro: &Pomodoro, tabs: &TabManager, window_id: crate::window_
         (None, None) => "growTerm".to_string(),
     };
     let ids = crate::window_registry::windows().ids();
-    with_window_number(title, crate::platform::WINDOW_SHORTCUT_PREFIX, &ids, window_id)
+    let title = with_window_number(title, keymap.window_hint().as_deref(), &ids, window_id);
+    with_config_problem(title, config_error, keymap.problem())
 }
 
 
@@ -2225,6 +2292,14 @@ mod tests {
         // 10번째부터는 단축키가 없다
         assert_eq!(title(&(1..=10).collect::<Vec<_>>(), 10), "growTerm");
         assert_eq!(with_window_number("growTerm".into(), None, &[7, 9], 9), "growTerm");
+    }
+
+    #[test]
+    fn title_says_what_is_wrong_with_the_settings() {
+        let title = |config, shortcuts| with_config_problem("growTerm".into(), config, shortcuts);
+        assert_eq!(title(None, None), "growTerm");
+        assert_eq!(title(None, Some("copy: needs cmd")), "⚠ shortcuts: copy: needs cmd | growTerm");
+        assert_eq!(title(Some("line 3: oops"), Some("x")), "⚠ config.toml line 3: oops | growTerm");
     }
 
     #[test]

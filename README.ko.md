@@ -53,7 +53,8 @@
 | Cmd+R | 응답 타이머 토글 |
 | Cmd+Shift+R | 설정 리로드 |
 
-AI 코칭, 반투명 모드, 뽀모도로 리셋은 전용 키가 없다. View 메뉴에서 실행한다.
+AI 코칭, 반투명 모드, 뽀모도로 리셋은 전용 키가 없다. View 메뉴에서 실행하거나 키를
+지정한다. 단축키는 모두 바꿀 수 있다: [단축키 설정](#단축키-설정-macos).
 
 ### 리눅스에서
 
@@ -131,6 +132,52 @@ exit = ["q", "Escape", "`"]
 ```
 
 기존 개별 설정 파일(`pomodoro_enabled` 등)은 첫 로드 시 `config.toml`로 자동 마이그레이션된다.
+
+### 단축키 설정 (macOS)
+
+바꾸고 싶은 것만 적으면 된다. 아래는 기본값이다. 저장한 뒤 Cmd+Shift+R을 누르면
+모든 창과 탭 표시, View 메뉴에 함께 반영된다.
+
+```toml
+[shortcuts]
+new_window = "cmd+n"
+detach_tab = "cmd+shift+n"
+split_tabs = "cmd+shift+d"
+gather_tabs = "cmd+shift+m"
+new_tab = "cmd+t"
+close_tab = "cmd+w"
+next_window = "cmd+`"
+prev_window = "cmd+shift+`"
+next_tab = "cmd+shift+]"
+prev_tab = "cmd+shift+["
+select_tab = "cmd"                            # 1–9와 함께 누름
+select_window = "cmd+option"                  # 1–9와 함께 누름
+page_up = "cmd+pageup"
+page_down = "cmd+pagedown"
+scroll_to_top = "cmd+home"
+scroll_to_bottom = "cmd+end"
+copy_input_line = "cmd+a"
+copy_mode = "cmd+shift+c"
+copy = "cmd+c"
+paste = "cmd+v"
+search = "cmd+f"
+zoom_in = "cmd+="
+zoom_out = "cmd+-"
+pomodoro = "cmd+p"
+reset_pomodoro = ""                           # 단축키 없음
+response_timer = "cmd+r"
+coaching = ""
+transparent_mode = ""
+reload_config = "cmd+shift+r"
+```
+
+- 보조키는 `cmd`, `shift`, `ctrl`, `option`이다. `cmd`는 반드시 들어가야 한다. `cmd` 없는 키는 셸의 몫이다.
+- 키는 글자, 숫자, 기호와 `escape`, `return`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`를 쓴다. 1–9는 `select_tab`과 `select_window` 전용이다.
+- `""`로 적으면 그 단축키를 끈다.
+- 쓸 수 없는 항목은 기본값으로 남고, 창 제목에 이유가 표시된다.
+- Cmd+Shift+3/4/5(스크린샷)처럼 macOS가 먼저 가져가는 키는 growTerm에 오지 않는다. Cmd+Q는 항상 종료다.
+
+리눅스 단축키는 고정이다.
 
 ### 코칭
 

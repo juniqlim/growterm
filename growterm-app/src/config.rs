@@ -128,6 +128,10 @@ pub struct Config {
     pub coaching_command: Option<String>,
     #[serde(default)]
     pub copy_mode_keys: CopyModeKeys,
+    /// Only what the user wrote, so saving does not freeze today's defaults.
+    /// `Keymap` makes sense of it.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub shortcuts: toml::Table,
     #[serde(default)]
     pub window_width: Option<f64>,
     #[serde(default)]
@@ -206,6 +210,7 @@ impl Default for Config {
             unfocused_tint_color: default_unfocused_tint_color(),
             coaching_command: None,
             copy_mode_keys: CopyModeKeys::default(),
+            shortcuts: toml::Table::new(),
             window_width: None,
             window_height: None,
             window_x: None,
@@ -263,6 +268,27 @@ impl Config {
         }
 
         Self::default()
+    }
+
+    /// Load for a running window. A file that cannot be read as settings is an
+    /// error here, so a typo does not throw every setting back to its default.
+    pub fn reload() -> Result<Self, String> {
+        match std::fs::read_to_string(config_path()) {
+            Ok(contents) => Self::check(&contents).map(|()| Self::parse_str(&contents)),
+            Err(_) => Ok(Self::load()),
+        }
+    }
+
+    fn check(contents: &str) -> Result<(), String> {
+        toml::from_str::<Config>(contents).map(drop).map_err(|e| {
+            let line = e.span().map(|span| contents[..span.start].matches('\n').count() + 1);
+            // The rest of the message lists what was expected, on lines of its own.
+            let why = e.message().lines().next().unwrap_or("cannot be read");
+            match line {
+                Some(line) => format!("line {line}: {why}"),
+                None => why.to_string(),
+            }
+        })
     }
 
     fn load_from_file(path: &std::path::Path) -> Self {
@@ -387,6 +413,23 @@ coaching_command = "claude -p --system 'You are a coach' '{prompt}'"
             config.coaching_command,
             Some("claude -p --system 'You are a coach' '{prompt}'".to_string())
         );
+    }
+
+    #[test]
+    fn shortcuts_are_saved_as_the_user_wrote_them() {
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("shortcuts"));
+
+        let written = "[shortcuts]\nsplit_tabs = \"cmd+e\"\n";
+        let saved = toml::to_string(&Config::parse_str(written)).unwrap();
+        assert!(saved.contains(written), "{saved}");
+        assert_eq!(Config::parse_str(&saved), Config::parse_str(written));
+    }
+
+    #[test]
+    fn a_broken_file_says_where() {
+        assert_eq!(Config::check("font_size = 20.0\n[shortcuts]\nnew_tab = \"cmd+t\""), Ok(()));
+        let error = Config::check("font_size = 20.0\n[shortcuts]\nnew_tab = cmd+t").unwrap_err();
+        assert_eq!(error, "line 3: invalid string");
     }
 
     #[test]

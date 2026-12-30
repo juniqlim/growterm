@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{sel, MainThreadMarker};
-use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindow, NSWindowStyleMask};
+use objc2_app_kit::{NSBackingStoreType, NSColor, NSEventModifierFlags, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
+use growterm_types::shortcut::{Chord, MenuItem};
 use growterm_types::Tile;
 
 use crate::dispatch::dispatch_async_main;
@@ -24,7 +25,7 @@ use raw_window_handle::{
     RawWindowHandle,
 };
 
-use crate::event::AppEvent;
+use crate::event::{AppEvent, Modifiers};
 use crate::view::TerminalView;
 
 /// 칸에 놓인 창이 원래 자리로 돌아가기 위한 기록.
@@ -172,6 +173,26 @@ impl MacWindow {
         set_view_menu_item_checked(sel!(toggleCoaching:), checked);
     }
 
+    /// Show a View menu item's shortcut. The keys themselves are handled by the
+    /// app before the menu gets to see them.
+    pub fn set_menu_shortcut(&self, item: MenuItem, chord: Option<Chord>) {
+        let action = match item {
+            MenuItem::Pomodoro => sel!(togglePomodoro:),
+            MenuItem::ResetPomodoro => sel!(resetPomodoro:),
+            MenuItem::ResponseTimer => sel!(toggleResponseTimer:),
+            MenuItem::Coaching => sel!(toggleCoaching:),
+            MenuItem::TransparentMode => sel!(toggleTransparentTabBar:),
+            MenuItem::ReloadConfig => sel!(reloadConfig:),
+        };
+        with_view_menu_item(action, move |item| {
+            let key = chord.map(|c| key_equivalent(c.keycode)).unwrap_or_default();
+            item.setKeyEquivalent(&NSString::from_str(&key));
+            if let Some(chord) = chord {
+                item.setKeyEquivalentModifierMask(modifier_flags(chord.modifiers));
+            }
+        });
+    }
+
     pub fn set_coaching_menu_enabled(&self, enabled: bool) {
         set_view_menu_item_enabled(sel!(toggleCoaching:), enabled);
     }
@@ -311,6 +332,50 @@ fn tile_rect(area: NSRect, tile: Tile) -> NSRect {
     NSRect::new(NSPoint::new(left, bottom), NSSize::new(right - left, top - bottom))
 }
 
+/// AppKit이 메뉴에서 키를 나타내는 문자. 글자가 아닌 키는 전용 유니코드를 쓴다.
+fn key_equivalent(keycode: u16) -> String {
+    use growterm_types::key_convert::key_name;
+
+    let name = key_name(keycode).unwrap_or_default();
+    let special = match name {
+        "escape" => '\u{1B}',
+        "return" => '\r',
+        "tab" => '\t',
+        "space" => ' ',
+        "backspace" => '\u{8}',
+        "delete" => '\u{F728}',
+        "up" => '\u{F700}',
+        "down" => '\u{F701}',
+        "left" => '\u{F702}',
+        "right" => '\u{F703}',
+        "home" => '\u{F729}',
+        "end" => '\u{F72B}',
+        "pageup" => '\u{F72C}',
+        "pagedown" => '\u{F72D}',
+        _ => {
+            // F1은 U+F704부터 차례로 놓인다.
+            let number = name.strip_prefix('f').and_then(|n| n.parse::<u32>().ok());
+            match number.and_then(|n| char::from_u32(0xF703 + n)) {
+                Some(function_key) => function_key,
+                None => return name.to_string(),
+            }
+        }
+    };
+    special.to_string()
+}
+
+fn modifier_flags(modifiers: Modifiers) -> NSEventModifierFlags {
+    [
+        (Modifiers::SHIFT, NSEventModifierFlags::Shift),
+        (Modifiers::CONTROL, NSEventModifierFlags::Control),
+        (Modifiers::ALT, NSEventModifierFlags::Option),
+        (Modifiers::SUPER, NSEventModifierFlags::Command),
+    ]
+    .into_iter()
+    .filter(|(modifier, _)| modifiers.contains(*modifier))
+    .fold(NSEventModifierFlags::empty(), |flags, (_, flag)| flags | flag)
+}
+
 /// 항목은 순번이 아니라 동작으로 찾는다. 메뉴에 항목이 끼어들어도 어긋나지 않는다.
 fn with_view_menu_item(action: Sel, f: impl FnOnce(&objc2_app_kit::NSMenuItem) + Send + 'static) {
     dispatch_async_main(move || {
@@ -374,6 +439,16 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn menu_keys_are_letters_or_appkit_function_characters() {
+        use growterm_types::key_convert::keycode as kc;
+        assert_eq!(key_equivalent(kc::ANSI_F), "f");
+        assert_eq!(key_equivalent(kc::ANSI_LEFT_BRACKET), "[");
+        assert_eq!(key_equivalent(kc::PAGE_UP), "\u{F72C}");
+        assert_eq!(key_equivalent(kc::F1), "\u{F704}");
+        assert_eq!(key_equivalent(kc::F12), "\u{F70F}");
     }
 
     #[test]

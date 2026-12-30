@@ -88,6 +88,13 @@ impl MacWindow {
 
     pub fn set_coaching_checked(&self, _checked: bool) {}
 
+    pub fn set_menu_shortcut(
+        &self,
+        _item: growterm_types::shortcut::MenuItem,
+        _chord: Option<growterm_types::shortcut::Chord>,
+    ) {
+    }
+
     pub fn set_coaching_menu_enabled(&self, _enabled: bool) {}
 
     pub fn set_transparent_tab_bar_checked(&self, _checked: bool) {}
