@@ -284,6 +284,10 @@ impl MacWindow {
         self.ns_window.makeKeyAndOrderFront(None);
     }
 
+    pub(crate) fn show_without_focus(&self) {
+        self.ns_window.orderFront(None);
+    }
+
     /// 이 창으로 키보드 포커스를 옮긴다.
     /// 창 전환 단축키는 앱 스레드에서 오므로 AppKit 호출을 메인 스레드로 넘긴다.
     pub fn focus(&self) {

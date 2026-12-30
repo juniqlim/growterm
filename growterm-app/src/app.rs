@@ -195,7 +195,8 @@ fn open_window(config: &crate::config::Config, tab: Option<Tab>) {
     let size = config.window_size();
     let config = config.clone();
     crate::platform::spawn_window(size, None, move |window, rx| {
-        launch_window(window, rx, config, tab, None);
+        launch_window(window.clone(), rx, config, tab, None);
+        window.focus();
     });
 }
 
@@ -674,7 +675,6 @@ pub fn run(
                                 crate::platform::spawn_window(config.window_size(), None, move |window, rx| {
                                     window.tile_on_screen_of(&origin, crate::tab::tile_at(index, count));
                                     launch_window(window.clone(), rx, cfg, Some(tab), None);
-                                    // 새 창은 뜰 때마다 포커스를 가져가므로 모두 뜬 뒤로 미뤄진다.
                                     if index == split.focus {
                                         window.focus();
                                     }

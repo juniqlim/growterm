@@ -86,7 +86,10 @@ pub fn run(
 ///
 /// 메인 디스패치 큐에서 `MacWindow`를 만들고 입력 채널을 연결한 뒤,
 /// `setup` 콜백을 호출해 호출자가 해당 창의 렌더러/이벤트 루프를 시작하게 한다.
-/// `run`의 최초 창 생성과 동일한 절차이며, tear-off로 새 창을 띄울 때 사용한다.
+/// tear-off로 새 창을 띄울 때도 사용한다.
+///
+/// 창은 포커스 없이 뜬다. 만든 자리에서 바로 키 창으로 삼으면 IME가 붙지 않아
+/// 한글이 자모로 풀리므로, 포커스가 필요하면 `setup`에서 `MacWindow::focus`를 부른다.
 pub fn spawn_window<F>(size: (f64, f64), position: Option<(f64, f64)>, setup: F)
 where
     F: FnOnce(Arc<MacWindow>, mpsc::Receiver<AppEvent>) + Send + 'static,
@@ -96,7 +99,7 @@ where
         let mac_window = MacWindow::new(mtm, "growterm", size.0, size.1, position);
         let (tx, rx) = mpsc::channel();
         mac_window.set_sender(tx);
-        mac_window.show();
+        mac_window.show_without_focus();
         if let Some((x, y)) = position {
             mac_window.set_position(x, y);
         }
