@@ -48,6 +48,7 @@ A terminal app that grows — GPU-accelerated terminal emulator written in Rust 
 | Cmd+PageUp/Down | Scroll one page |
 | Cmd+Home / End | Scroll to top / bottom |
 | Cmd+Click | Open URL under cursor |
+| Shift+Drag | Select text while a program is using the mouse |
 | `` ` `` or Cmd+Shift+C | Enter / exit copy mode |
 | Cmd+P | Toggle pomodoro timer |
 | Cmd+R | Toggle response timer |
@@ -67,6 +68,7 @@ dock icon's right-click menu.
 | Ctrl+C | Copy selection |
 | Ctrl+V | Paste |
 | Ctrl+A | Copy input line to clipboard |
+| Shift+Drag | Select text while a program is using the mouse |
 | Ctrl+Shift+N | New window |
 | Ctrl+Shift+T | New tab |
 | Ctrl+Shift+W | Close tab |

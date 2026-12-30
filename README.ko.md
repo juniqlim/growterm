@@ -48,6 +48,7 @@
 | Cmd+PageUp/Down | 한 페이지 스크롤 |
 | Cmd+Home / End | 최상단 / 최하단 스크롤 |
 | Cmd+Click | 커서 아래 URL 열기 |
+| Shift+드래그 | 마우스를 쓰는 프로그램 안에서 글자 선택 |
 | `` ` `` 또는 Cmd+Shift+C | 복사 모드 진입 / 종료 |
 | Cmd+P | 뽀모도로 타이머 토글 |
 | Cmd+R | 응답 타이머 토글 |
@@ -66,6 +67,7 @@ GNOME과 X11이 Super 키를 가져가므로, 단축키는 Ctrl과 Alt 위에 �
 | Ctrl+C | 선택 영역 복사 |
 | Ctrl+V | 붙여넣기 |
 | Ctrl+A | 입력 줄 클립보드 복사 |
+| Shift+드래그 | 마우스를 쓰는 프로그램 안에서 글자 선택 |
 | Ctrl+Shift+N | 새 창 |
 | Ctrl+Shift+T | 새 탭 |
 | Ctrl+Shift+W | 탭 닫기 |

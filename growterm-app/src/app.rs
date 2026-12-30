@@ -84,9 +84,31 @@ fn type_into_search(search_mode: &mut SearchMode, text: &str, tabs: &TabManager)
     refresh_search(search_mode, tabs);
 }
 
+/// 누른 버튼을 탭 안의 프로그램이 받았는지. 드래그와 떼기는 누를 때의 결정을 따른다.
+#[derive(Default)]
+struct MousePress {
+    to_program: bool,
+}
+
+impl MousePress {
+    /// `tracking`은 프로그램이 마우스를 쓰는지. 프로그램에 넘겨야 하면 true.
+    /// Shift를 누르고 있으면 터미널이 글자 선택에 쓴다.
+    fn press(&mut self, tracking: bool, modifiers: Modifiers) -> bool {
+        self.to_program = tracking && !modifiers.contains(Modifiers::SHIFT);
+        self.to_program
+    }
+
+    fn held_by_program(&self) -> bool {
+        self.to_program
+    }
+
+    fn release(&mut self) -> bool {
+        std::mem::take(&mut self.to_program)
+    }
+}
+
 /// Send an SGR mouse report to the active tab if its program tracks the mouse
 /// at `min_mode` or above. `suffix` is 'M' for press/motion, 'm' for release.
-/// Returns whether the program took the event.
 fn report_mouse(
     tabs: &mut TabManager,
     min_mode: u8,
@@ -96,15 +118,14 @@ fn report_mouse(
     (cw, ch): (f32, f32),
     button: u32,
     suffix: char,
-) -> bool {
-    let Some(tab) = tabs.active_tab_mut() else { return false };
+) {
+    let Some(tab) = tabs.active_tab_mut() else { return };
     if tab.mouse_mode.load(Ordering::Relaxed) < min_mode {
-        return false;
+        return;
     }
     let (row, col) = selection::pixel_to_cell(x as f32, y as f32 - y_offset, cw, ch);
     let seq = format!("\x1b[<{button};{};{}{suffix}", col as u32 + 1, row as u32 + 1);
     send_to_pty(tab, seq.as_bytes());
-    true
 }
 
 /// Write to the tab's shell. A shell that is gone has nothing to receive.
@@ -482,6 +503,7 @@ pub fn run(
     const COPY_FLASH_DURATION: Duration = Duration::from_millis(150);
     let mut tab_dragging: Option<usize> = None;
     let mut tab_drag_start_x: f32 = 0.0;
+    let mut mouse_press = MousePress::default();
     // 닫기 버튼을 누른 채인 탭의 id. 버튼 위에서 떼야 닫힌다.
     let mut tab_close_pressed: Option<u64> = None;
     let mut mouse_pos: (f32, f32) = (-1.0, -1.0);
@@ -1089,7 +1111,14 @@ pub fn run(
 
                 // Mouse tracking: send SGR report to PTY
                 let y_offset = content_y!();
-                if report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'M') {
+                let tracking = tabs.active_tab().is_some_and(|t| t.mouse_mode.load(Ordering::Relaxed) > 0);
+                if mouse_press.press(tracking, modifiers) {
+                    report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'M');
+                    // Shift+드래그로 남긴 선택은 보통 클릭으로 지운다.
+                    if !sel.is_empty() {
+                        sel.clear();
+                        window.request_redraw();
+                    }
                     continue;
                 }
 
@@ -1152,7 +1181,8 @@ pub fn run(
                 }
                 // Mouse tracking: send SGR drag report to PTY
                 let y_offset = content_y!();
-                if report_mouse(&mut tabs, 2, x, y, y_offset, drawer.cell_size(), 32, 'M') {
+                if mouse_press.held_by_program() {
+                    report_mouse(&mut tabs, 2, x, y, y_offset, drawer.cell_size(), 32, 'M');
                     continue;
                 }
                 if scrollbar_dragging {
@@ -1204,13 +1234,13 @@ pub fn run(
                     scrollbar_dragging = false;
                     continue;
                 }
-                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height)) {
+                // Mouse tracking: 누름을 받은 프로그램은 어디서 떼든 알아야 한다.
+                let y_offset = content_y!();
+                if mouse_press.release() {
+                    report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'm');
                     continue;
                 }
-
-                // Mouse tracking: send SGR release report to PTY
-                let y_offset = content_y!();
-                if report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'm') {
+                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height)) {
                     continue;
                 }
 
@@ -1998,6 +2028,36 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
 mod tests {
     use super::*;
     use growterm_types::TerminalCommand;
+
+    #[test]
+    fn a_program_that_tracks_the_mouse_gets_the_whole_drag() {
+        let mut mouse = MousePress::default();
+        assert!(mouse.press(true, Modifiers::empty()));
+        assert!(mouse.held_by_program());
+        assert!(mouse.release());
+        assert!(!mouse.held_by_program());
+        assert!(!mouse.release());
+    }
+
+    #[test]
+    fn shift_keeps_the_drag_in_the_terminal() {
+        let mut mouse = MousePress::default();
+        assert!(!mouse.press(true, Modifiers::SHIFT));
+        assert!(!mouse.held_by_program());
+        assert!(!mouse.release());
+    }
+
+    #[test]
+    fn cmd_click_still_goes_to_the_program() {
+        assert!(MousePress::default().press(true, Modifiers::SUPER));
+    }
+
+    #[test]
+    fn the_terminal_keeps_the_mouse_when_no_program_tracks_it() {
+        let mut mouse = MousePress::default();
+        assert!(!mouse.press(false, Modifiers::empty()));
+        assert!(!mouse.release());
+    }
 
     #[test]
     fn small_scrolls_add_up_to_a_line() {
