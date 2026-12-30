@@ -162,7 +162,7 @@ fn setup_main_menu(app: &NSApplication) {
 /// 실행 파일을 심볼릭 링크로 연결한다.
 /// .app 번들로 실행 시에는 아무 작업도 하지 않는다.
 fn ensure_bundle_identifier() {
-    if should_skip_bundle_relaunch() {
+    if relaunch_disabled(std::env::var("GROWTERM_DISABLE_APP_RELAUNCH").ok().as_deref()) {
         return;
     }
 
@@ -224,11 +224,9 @@ fn ensure_bundle_identifier() {
     std::process::exit(0);
 }
 
-fn should_skip_bundle_relaunch() -> bool {
-    matches!(
-        std::env::var("GROWTERM_DISABLE_APP_RELAUNCH"),
-        Ok(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
-    )
+/// `GROWTERM_DISABLE_APP_RELAUNCH`의 값을 해석한다.
+fn relaunch_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
 #[cfg(test)]
@@ -236,15 +234,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_skip_bundle_relaunch_when_env_is_set() {
-        unsafe { std::env::set_var("GROWTERM_DISABLE_APP_RELAUNCH", "1") };
-        assert!(should_skip_bundle_relaunch());
-        unsafe { std::env::remove_var("GROWTERM_DISABLE_APP_RELAUNCH") };
+    fn relaunch_is_disabled_by_a_truthy_value() {
+        assert!(relaunch_disabled(Some("1")));
+        assert!(relaunch_disabled(Some("true")));
     }
 
     #[test]
-    fn should_not_skip_bundle_relaunch_when_env_is_unset() {
-        unsafe { std::env::remove_var("GROWTERM_DISABLE_APP_RELAUNCH") };
-        assert!(!should_skip_bundle_relaunch());
+    fn relaunch_stays_on_when_unset_or_falsy() {
+        for value in [None, Some(""), Some("0"), Some("false"), Some("FALSE")] {
+            assert!(!relaunch_disabled(value), "{value:?}");
+        }
     }
 }
