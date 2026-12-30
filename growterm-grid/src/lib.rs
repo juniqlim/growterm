@@ -528,6 +528,12 @@ impl Grid {
         &self.scrollback
     }
 
+    /// The rows on screen now, counted from the oldest row of the scrollback.
+    pub fn visible_rows(&self) -> std::ops::Range<usize> {
+        let first = self.scrollback.len().saturating_sub(self.scroll_offset);
+        first..first + self.rows
+    }
+
     pub fn visible_cells(&self) -> std::borrow::Cow<'_, Vec<Vec<Cell>>> {
         if self.scroll_offset == 0 {
             return std::borrow::Cow::Borrowed(&self.cells);
@@ -535,9 +541,7 @@ impl Grid {
         if self.in_alt_screen {
             debug_log::write(|| format!("WARNING: visible_cells with scroll_offset={} in alt screen, scrollback={}", self.scroll_offset, self.scrollback.len()));
         }
-        let sb_len = self.scrollback.len();
-        let sb_start = sb_len.saturating_sub(self.scroll_offset);
-        let mut result: Vec<Vec<Cell>> = self.scrollback[sb_start..].to_vec();
+        let mut result: Vec<Vec<Cell>> = self.scrollback[self.visible_rows().start..].to_vec();
         let screen_rows_needed = self.rows - result.len().min(self.rows);
         result.extend_from_slice(&self.cells[..screen_rows_needed]);
         result.truncate(self.rows);

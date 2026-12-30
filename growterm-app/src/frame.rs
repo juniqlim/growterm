@@ -67,7 +67,7 @@ impl<'a> FrameView<'a> {
         let state = layout.tabs.active_tab()?.terminal.lock_recover();
         let grid = &state.grid;
         let scrolled = grid.scroll_offset() > 0;
-        let first_row = grid.scrollback_len().saturating_sub(grid.scroll_offset());
+        let first_row = grid.visible_rows().start;
         let total = (grid.scrollback_len() + grid.cells().len()) as f32;
         let cursor = (!scrolled).then(|| grid.cursor_pos());
         // 글자를 복사하지 않으려고 탭을 잡고 있는 동안 그릴 목록까지 만든다.

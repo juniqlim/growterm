@@ -815,8 +815,10 @@ fn visible_cells_with_scroll_offset_shows_scrollback() {
     }
     // scrollback has "AAAAA", cells has ["BBBBB", "CCCCC"]
     assert_eq!(grid.scroll_offset(), 0);
+    assert_eq!(grid.visible_rows(), 1..3);
     grid.scroll_up_view(1);
     assert_eq!(grid.scroll_offset(), 1);
+    assert_eq!(grid.visible_rows(), 0..2);
     let vis = grid.visible_cells();
     assert_eq!(vis.len(), 2);
     // Should see "AAAAA" and "BBBBB"

@@ -287,17 +287,6 @@ fn enter_copy_mode(copy_mode: &mut CopyMode, sel: &mut Selection, window: &MacWi
     }
 }
 
-/// Convert screen row to absolute row (including scrollback).
-fn screen_to_abs_row(tabs: &TabManager, screen_row: u16) -> u32 {
-    if let Some(tab) = tabs.active_tab() {
-        let state = tab.terminal.lock_recover();
-        let base = state.grid.scrollback_len().saturating_sub(state.grid.scroll_offset());
-        screen_row as u32 + base as u32
-    } else {
-        screen_row as u32
-    }
-}
-
 /// 주어진 창에 대한 GPU 렌더러를 생성하고 이벤트 루프를 백그라운드 스레드로 시작한다.
 /// 최초 창(main)과 tear-off로 생성된 추가 창 모두 이 경로로 세션을 시작한다.
 /// `GpuDrawer::new`는 메인 스레드에서 호출되어야 하므로, 이 함수도 메인 스레드
@@ -625,7 +614,7 @@ pub fn run(
             ($x:expr, $y:expr) => {{
                 let (cw, ch) = drawer.cell_size();
                 let (row, col) = selection::mouse_pixel_to_cell($x as f32, $y as f32, cw, ch, content_top);
-                (screen_to_abs_row(&tabs, row), col)
+                (tabs.active_tab().map_or(row as u32, |tab| tab.abs_row(row)), col)
             }};
         }
         let asked_here = matches!(event, AppEvent::ReloadConfig);
@@ -901,17 +890,12 @@ pub fn run(
                             if let Some(m) = search_mode.current_match() {
                                 if let Some(tab) = tabs.active_tab() {
                                     let mut state = tab.terminal.lock_recover();
-                                    let sb_len = state.grid.scrollback_len();
-                                    let visible_rows = state.grid.cells().len();
-                                    let offset = state.grid.scroll_offset();
-                                    let view_top = sb_len.saturating_sub(offset) as u32;
-                                    let view_bottom = view_top + visible_rows as u32;
-                                    let target = m.abs_row;
-                                    if target < view_top || target >= view_bottom {
+                                    let visible = state.grid.visible_rows();
+                                    let target = m.abs_row as usize;
+                                    if !visible.contains(&target) {
                                         // Center the match on screen
-                                        let center_offset = sb_len.saturating_sub(target as usize).saturating_add(visible_rows / 2);
-                                        let new_offset = center_offset.min(sb_len);
-                                        state.grid.set_scroll_offset(new_offset);
+                                        let below = state.grid.scrollback_len().saturating_sub(target);
+                                        state.grid.set_scroll_offset(below + visible.len() / 2);
                                     }
                                 }
                             }
@@ -1007,17 +991,12 @@ pub fn run(
                     if let Some(tab) = tabs.active_tab() {
                         let mut state = tab.terminal.lock_recover();
                         let sb_len = state.grid.scrollback_len();
-                        let visible_rows = state.grid.cells().len();
-                        let offset = state.grid.scroll_offset();
-                        let view_top = sb_len.saturating_sub(offset) as u32;
-                        let view_bottom = view_top + visible_rows as u32;
-                        let cursor_row = copy_mode.cursor.0;
-                        if cursor_row < view_top {
-                            let new_offset = sb_len.saturating_sub(cursor_row as usize);
-                            state.grid.set_scroll_offset(new_offset);
-                        } else if cursor_row >= view_bottom {
-                            let new_offset = sb_len.saturating_sub(cursor_row as usize + 1 - visible_rows);
-                            state.grid.set_scroll_offset(new_offset);
+                        let visible = state.grid.visible_rows();
+                        let cursor_row = copy_mode.cursor.0 as usize;
+                        if cursor_row < visible.start {
+                            state.grid.set_scroll_offset(sb_len.saturating_sub(cursor_row));
+                        } else if cursor_row >= visible.end {
+                            state.grid.set_scroll_offset(sb_len.saturating_sub(cursor_row + 1 - visible.len()));
                         }
                     }
                     }

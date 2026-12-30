@@ -439,6 +439,11 @@ impl Tab {
         *self.redraw_window.lock().unwrap() = Some(window);
     }
 
+    /// The row on screen, counted from the oldest row of the scrollback.
+    pub fn abs_row(&self, screen_row: u16) -> u32 {
+        self.terminal.lock_recover().grid.visible_rows().start as u32 + screen_row as u32
+    }
+
     pub fn spawn(rows: u16, cols: u16, window: Arc<MacWindow>) -> Result<Self, std::io::Error> {
         Self::spawn_with_cwd(rows, cols, window, None)
     }
