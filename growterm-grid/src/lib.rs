@@ -534,6 +534,23 @@ impl Grid {
         first..first + self.rows
     }
 
+    /// Scroll just far enough to bring the row on screen.
+    pub fn scroll_to_show(&mut self, row: usize) {
+        let visible = self.visible_rows();
+        if row < visible.start {
+            self.set_scroll_offset(self.scrollback.len().saturating_sub(row));
+        } else if row >= visible.end {
+            self.set_scroll_offset(self.scrollback.len().saturating_sub(row + 1 - self.rows));
+        }
+    }
+
+    /// Bring the row to the middle of the screen, unless it is on screen already.
+    pub fn scroll_to_center(&mut self, row: usize) {
+        if !self.visible_rows().contains(&row) {
+            self.set_scroll_offset((self.scrollback.len() + self.rows / 2).saturating_sub(row));
+        }
+    }
+
     pub fn visible_cells(&self) -> std::borrow::Cow<'_, Vec<Vec<Cell>>> {
         if self.scroll_offset == 0 {
             return std::borrow::Cow::Borrowed(&self.cells);

@@ -889,14 +889,7 @@ pub fn run(
                             // 현재 매치로 스크롤
                             if let Some(m) = search_mode.current_match() {
                                 if let Some(tab) = tabs.active_tab() {
-                                    let mut state = tab.terminal.lock_recover();
-                                    let visible = state.grid.visible_rows();
-                                    let target = m.abs_row as usize;
-                                    if !visible.contains(&target) {
-                                        // Center the match on screen
-                                        let below = state.grid.scrollback_len().saturating_sub(target);
-                                        state.grid.set_scroll_offset(below + visible.len() / 2);
-                                    }
+                                    tab.terminal.lock_recover().grid.scroll_to_center(m.abs_row as usize);
                                 }
                             }
                         }
@@ -988,17 +981,9 @@ pub fn run(
 
                     // 커서 행이 화면에 보이도록 스크롤 조정 (복사모드 활성 중에만)
                     if copy_mode.active {
-                    if let Some(tab) = tabs.active_tab() {
-                        let mut state = tab.terminal.lock_recover();
-                        let sb_len = state.grid.scrollback_len();
-                        let visible = state.grid.visible_rows();
-                        let cursor_row = copy_mode.cursor.0 as usize;
-                        if cursor_row < visible.start {
-                            state.grid.set_scroll_offset(sb_len.saturating_sub(cursor_row));
-                        } else if cursor_row >= visible.end {
-                            state.grid.set_scroll_offset(sb_len.saturating_sub(cursor_row + 1 - visible.len()));
+                        if let Some(tab) = tabs.active_tab() {
+                            tab.terminal.lock_recover().grid.scroll_to_show(copy_mode.cursor.0 as usize);
                         }
-                    }
                     }
 
                     render_with_scrollbar!();

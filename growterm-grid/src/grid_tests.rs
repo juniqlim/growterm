@@ -827,6 +827,24 @@ fn visible_cells_with_scroll_offset_shows_scrollback() {
 }
 
 #[test]
+fn scrolling_to_a_row_moves_only_when_it_is_out_of_sight() {
+    let mut grid = Grid::new(5, 4);
+    for _ in 0..13 {
+        grid.apply(&TerminalCommand::Newline);
+    }
+    assert_eq!(grid.visible_rows(), 10..14);
+
+    for (row, visible) in [(12, 10..14), (5, 5..9), (7, 5..9), (9, 6..10)] {
+        grid.scroll_to_show(row);
+        assert_eq!(grid.visible_rows(), visible, "show row {row}");
+    }
+    for (row, visible) in [(8, 6..10), (4, 2..6), (0, 0..4), (13, 10..14)] {
+        grid.scroll_to_center(row);
+        assert_eq!(grid.visible_rows(), visible, "center row {row}");
+    }
+}
+
+#[test]
 fn scroll_down_view_decreases_offset() {
     let mut grid = Grid::new(5, 2);
     for c in "AAAAA".chars() {
