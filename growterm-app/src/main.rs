@@ -2,6 +2,7 @@ mod lock;
 mod app;
 mod config;
 mod copy_mode;
+mod frame;
 mod header;
 mod last_cwd;
 mod search_mode;

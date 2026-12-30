@@ -1,6 +1,7 @@
 pub mod lock;
 pub mod config;
 pub mod copy_mode;
+pub mod frame;
 pub mod header;
 pub mod last_cwd;
 pub mod overlay;

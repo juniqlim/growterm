@@ -43,6 +43,7 @@ impl FreezeLog {
     }
 }
 use crate::copy_mode::CopyMode;
+use crate::frame::{paint, FrameView, SearchBar};
 use crate::header::Header;
 use crate::overlay::{self, Overlay};
 use crate::pointer::{Drag, Layout, Pointer, Press, Release};
@@ -499,18 +500,29 @@ pub fn run(
     macro_rules! do_render {
         () => {{
             let now = Instant::now();
-            let show_scrollbar = pointer.scrolling() || overlay.scrollbar_visible(now);
             window.set_has_selection(!sel.is_empty());
-            let search_hl = search_mode.highlight_ranges();
-            let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
-            let search_bar_info = if search_mode.active {
-                Some((search_mode.query.as_str(), search_mode.matches.len(), search_mode.current))
-            } else {
-                None
-            };
-            let hover = pointer.hovered_tab(&layout!());
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, overlay.underlined(), pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, overlay.flashing_rows(now), pointer.dragged_tab(), hover, &header, &search_hl, search_cur, search_bar_info, tint_now!()) {
-                window.request_redraw();
+            let layout = layout!();
+            if let Some(mut view) = FrameView::new(&layout, &sel, &preedit) {
+                if !pointer.scrolling() && !overlay.scrollbar_visible(now) {
+                    view.scrollbar = None;
+                }
+                if let Some(tab_bar) = &mut view.tab_bar {
+                    tab_bar.dragging_index = pointer.dragged_tab();
+                    tab_bar.hover = pointer.hovered_tab(&layout);
+                }
+                view.underlined = overlay.underlined();
+                view.flashing_rows = overlay.flashing_rows(now);
+                view.search_matches = search_mode.highlight_ranges();
+                view.current_match = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
+                view.search_bar = search_mode.active.then(|| SearchBar {
+                    query: &search_mode.query,
+                    count: search_mode.matches.len(),
+                    current: search_mode.current,
+                });
+                view.is_break = pomodoro.is_input_blocked();
+                view.break_text = pomodoro.coaching_lines();
+                view.unfocused_tint = tint_now!();
+                paint(&mut drawer, &view);
             }
         }};
     }
@@ -1781,151 +1793,6 @@ fn shell_escape(path: &str) -> String {
     } else {
         path.to_string()
     }
-}
-
-/// Returns true if the glyph budget was exceeded and another redraw is needed.
-fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, flashing_rows: Option<(u16, u16)>, tab_dragging: Option<usize>, tab_hover: Option<growterm_gpu_draw::TabHover>, header: &Header, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
-    let tab = match tabs.active_tab() {
-        Some(t) => t,
-        None => return false,
-    };
-
-    let state = tab.terminal.lock_recover();
-    let scrolled = state.grid.scroll_offset() > 0;
-    let cursor_pos = state.grid.cursor_pos();
-    let cursor = if scrolled || !state.grid.cursor_visible() {
-        None
-    } else {
-        Some(cursor_pos)
-    };
-    let preedit_str = if preedit.is_empty() || scrolled {
-        None
-    } else {
-        Some(preedit)
-    };
-
-    let scrollback_len = state.grid.scrollback_len();
-    let content_top = header.content_top(tabs, drawer.tab_bar_height(), &state.grid);
-    let rows = state.grid.cells().len();
-    let scroll_offset = state.grid.scroll_offset();
-    let scrollbar = if show_scrollbar && scrollback_len > 0 {
-        let total = (scrollback_len + rows) as f32;
-        let thumb_height = rows as f32 / total;
-        let thumb_top = (scrollback_len - scroll_offset) as f32 / total;
-        Some((thumb_top, thumb_height))
-    } else {
-        None
-    };
-    let visible = state.grid.visible_cells();
-    let view_base = (state
-        .grid
-        .scrollback_len()
-        .saturating_sub(state.grid.scroll_offset())) as u32;
-    let visible_rows = visible.len() as u16;
-    let sel_range = sel.screen_normalized(view_base, visible_rows);
-
-    let show_tab_bar = tabs.show_tab_bar();
-    let mut commands = growterm_render_cmd::generate_with_offset(
-        &visible,
-        cursor,
-        preedit_str,
-        sel_range,
-        0,
-        state.palette,
-        None,
-        if scrolled { None } else { Some(cursor_pos) },
-    );
-
-    // Post-process: add UNDERLINE flag for hover URL ranges (multi-row)
-    for &(abs_row, start_col, end_col) in hover_url_ranges {
-        if abs_row >= view_base && abs_row < view_base + visible_rows as u32 {
-            let screen_row = (abs_row - view_base) as u16;
-            for cmd in commands.iter_mut() {
-                if cmd.row == screen_row && cmd.col >= start_col && cmd.col < end_col {
-                    cmd.flags |= growterm_types::CellFlags::UNDERLINE;
-                }
-            }
-        }
-    }
-
-    // Copy flash: briefly invert fg/bg on cursor row
-    if let Some((flash_start, flash_end)) = flashing_rows {
-        for cmd in commands.iter_mut() {
-            if cmd.row >= flash_start && cmd.row <= flash_end {
-                std::mem::swap(&mut cmd.fg, &mut cmd.bg);
-            }
-        }
-    }
-
-    // Search highlights: yellow background for all matches
-    for &(abs_row, start_col, end_col) in search_highlights {
-        if abs_row >= view_base && abs_row < view_base + visible_rows as u32 {
-            let screen_row = (abs_row - view_base) as u16;
-            for cmd in commands.iter_mut() {
-                if cmd.row == screen_row && cmd.col >= start_col && cmd.col < end_col {
-                    cmd.bg = growterm_types::Rgb { r: 100, g: 100, b: 0 };
-                    cmd.fg = growterm_types::Rgb { r: 255, g: 255, b: 255 };
-                }
-            }
-        }
-    }
-
-    // Current search match: brighter highlight (orange)
-    if let Some((abs_row, start_col, end_col)) = search_current {
-        if abs_row >= view_base && abs_row < view_base + visible_rows as u32 {
-            let screen_row = (abs_row - view_base) as u16;
-            for cmd in commands.iter_mut() {
-                if cmd.row == screen_row && cmd.col >= start_col && cmd.col < end_col {
-                    cmd.bg = growterm_types::Rgb { r: 200, g: 120, b: 0 };
-                    cmd.fg = growterm_types::Rgb { r: 255, g: 255, b: 255 };
-                }
-            }
-        }
-    }
-
-    // Search bar: render query text on the bottom row
-    if let Some((query, match_count, current_idx)) = search_bar {
-        let last_row = visible_rows.saturating_sub(1);
-        // Clear last row
-        for cmd in commands.iter_mut() {
-            if cmd.row == last_row {
-                cmd.character = ' ';
-                cmd.bg = growterm_types::Rgb { r: 40, g: 40, b: 40 };
-                cmd.fg = growterm_types::Rgb { r: 200, g: 200, b: 200 };
-            }
-        }
-        // Write search bar text
-        let bar_text = if match_count > 0 {
-            format!("/{} [{}/{}]", query, current_idx + 1, match_count)
-        } else if query.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{} [no match]", query)
-        };
-        for (i, c) in bar_text.chars().enumerate() {
-            if let Some(cmd) = commands.iter_mut().find(|cmd| cmd.row == last_row && cmd.col == i as u16) {
-                cmd.character = c;
-                cmd.fg = growterm_types::Rgb { r: 255, g: 255, b: 255 };
-            }
-        }
-    }
-
-    drop(state);
-
-    let tab_bar = if show_tab_bar {
-        let info = tabs.tab_bar_info();
-        Some(growterm_gpu_draw::TabBarInfo {
-            titles: info.titles,
-            active_index: info.active_index,
-            dragging_index: tab_dragging,
-            hover: tab_hover,
-        })
-    } else {
-        None
-    };
-
-    drawer.draw(&commands, scrollbar, tab_bar.as_ref(), is_break, break_text, header.transparent(), content_top, header.covering_height(), header.opacity(), unfocused_tint);
-    false
 }
 
 #[cfg(test)]
