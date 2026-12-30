@@ -184,8 +184,11 @@ impl Grid {
         }
 
         if new_rows < old_rows {
-            // Shrink: move excess top rows to scrollback (keep cursor visible)
-            let rows_to_remove = old_rows - new_rows;
+            // Shrink: drop the blank rows below first, then move excess top
+            // rows to scrollback (keep cursor visible)
+            let blank = self.blank_rows_below().min(old_rows - new_rows);
+            self.cells.truncate(old_rows - blank);
+            let rows_to_remove = old_rows - blank - new_rows;
             // Don't remove more rows than cursor_row (keep cursor on screen)
             let removable = rows_to_remove.min(self.cursor_row);
             for _ in 0..removable {
@@ -202,9 +205,10 @@ impl Grid {
                 self.scrollback.remove(0);
             }
         } else if new_rows > old_rows {
-            // Expand: restore rows from scrollback to top (primary screen only)
+            // Expand: restore rows from scrollback to top (primary screen only).
+            // A screen with blank rows below pushed nothing up when it shrank.
             let rows_to_add = new_rows - old_rows;
-            if !self.in_alt_screen {
+            if !self.in_alt_screen && self.blank_rows_below() == 0 {
                 let restore = rows_to_add.min(self.scrollback.len());
                 for _ in 0..restore {
                     let mut row = self.scrollback.pop().unwrap();
@@ -415,6 +419,16 @@ impl Grid {
             self.fit_to_size();
         }
         self.in_alt_screen = false;
+    }
+
+    /// How many rows at the bottom are untouched, below both the cursor and
+    /// anything written.
+    fn blank_rows_below(&self) -> usize {
+        self.cells[self.cursor_row + 1..]
+            .iter()
+            .rev()
+            .take_while(|row| row.iter().all(|cell| *cell == Cell::default()))
+            .count()
     }
 
     /// Force cells, scrollback and the cursor back inside `rows` x `cols`.

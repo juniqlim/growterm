@@ -131,3 +131,16 @@ fn the_grid_follows_the_window_size() {
         app.wait("the new grid", |s| s.numbers("grid") == [cols, rows]);
     }
 }
+
+#[test]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn a_second_tab_does_not_push_the_top_line_away() {
+    let mut app = Driver::launch("topline", "clear; echo ABCDE''FGHIJ\n");
+    app.wait("the letters", |s| s.row_of(LETTERS) == Some(0));
+    let s = open_tabs(&mut app, 2);
+    let first = s.tabs()[0].clone();
+
+    app.send(&[down(s.tab_at(0, 0.5), ""), up(s.tab_at(0, 0.5))]);
+    let s = app.wait("the first tab", |s| s.text("active") == first);
+    assert_eq!(s.row_of(LETTERS), Some(0), "{s:#?}");
+}

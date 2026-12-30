@@ -679,8 +679,9 @@ fn resize_clamps_cursor() {
     grid.apply(&TerminalCommand::CursorPosition { row: 8, col: 8 }); // row 7, col 7
     grid.resize(5, 5);
     grid.apply(&TerminalCommand::Print('C'));
-    // 5 top rows moved to scrollback, cursor_row 7->2, col clamped to 4
-    assert_eq!(grid.cells()[2][4].character, 'C');
+    // 2 blank rows below dropped, 3 top rows moved to scrollback:
+    // cursor_row 7->4, col clamped to 4
+    assert_eq!(grid.cells()[4][4].character, 'C');
 }
 
 // === Step 9: cursor_pos ===
@@ -1421,6 +1422,68 @@ fn resize_expand_restores_partial_scrollback() {
     assert_eq!(grid.cells()[1][0].character, 'C');
     assert_eq!(grid.scrollback_len(), 1);
     assert_eq!(grid.scrollback()[0][0].character, 'A');
+}
+
+/// 스크롤백에 `history`줄이 있고, 화면 위쪽에만 `rows`가 적힌 6줄짜리 화면.
+/// 커서는 마지막으로 적은 줄에 있다.
+fn grid_with_blank_rows_below(history: usize, rows: &[char]) -> Grid {
+    let mut grid = Grid::new(5, 6);
+    for _ in 0..history {
+        grid.apply(&TerminalCommand::CursorPosition { row: 6, col: 1 });
+        grid.apply(&TerminalCommand::Newline);
+    }
+    for (r, ch) in rows.iter().enumerate() {
+        grid.apply(&TerminalCommand::CursorPosition { row: r as u16 + 1, col: 1 });
+        grid.apply(&TerminalCommand::Print(*ch));
+    }
+    assert_eq!(grid.scrollback_len(), history);
+    grid
+}
+
+fn first_column(grid: &Grid) -> String {
+    grid.cells().iter().map(|row| row[0].character).collect()
+}
+
+#[test]
+fn shrinking_takes_blank_rows_below_before_the_top_ones() {
+    let mut grid = grid_with_blank_rows_below(0, &['A', 'B']);
+    grid.resize(5, 4);
+    assert_eq!(first_column(&grid), "AB  ");
+    assert_eq!(grid.scrollback_len(), 0);
+    assert_eq!(grid.cursor_pos(), (1, 1));
+}
+
+#[test]
+fn shrinking_past_the_blank_rows_moves_only_the_rest_up() {
+    let mut grid = grid_with_blank_rows_below(0, &['A', 'B', 'C', 'D']);
+    grid.resize(5, 3);
+    assert_eq!(first_column(&grid), "BCD");
+    assert_eq!(grid.scrollback_len(), 1);
+    assert_eq!(grid.cursor_pos(), (2, 1));
+}
+
+#[test]
+fn shrinking_does_not_count_rows_written_below_the_cursor_as_blank() {
+    let mut grid = grid_with_blank_rows_below(0, &['A', 'B', 'C', 'D', 'E']);
+    grid.apply(&TerminalCommand::CursorPosition { row: 3, col: 1 });
+    grid.resize(5, 4);
+    assert_eq!(first_column(&grid), "BCDE");
+    assert_eq!(grid.cursor_pos(), (1, 0));
+}
+
+/// 탭 바가 생겼다 사라지는 일을 되풀이해도 화면은 그대로여야 한다.
+#[test]
+fn shrinking_and_growing_back_leaves_the_screen_as_it_was() {
+    for rows in [&['A', 'B'][..], &['A', 'B', 'C', 'D', 'E', 'F'][..]] {
+        let mut grid = grid_with_blank_rows_below(3, rows);
+        let before = (first_column(&grid), grid.cursor_pos());
+        for _ in 0..3 {
+            grid.resize(5, 5);
+            grid.resize(5, 6);
+            assert_eq!((first_column(&grid), grid.cursor_pos()), before);
+            assert_eq!(grid.scrollback_len(), 3);
+        }
+    }
 }
 
 // === wrap_cursor must respect scroll region ===
