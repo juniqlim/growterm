@@ -5,7 +5,6 @@ use std::io::Write;
 const MAX_SCROLLBACK: usize = 10_000;
 
 // 디버깅 시 /Users/juniq/growterm-debug.log 에 로그 남길 때 사용
-#[allow(dead_code)]
 fn debug_log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -76,10 +75,6 @@ impl Grid {
 
     pub fn cells(&self) -> &[Vec<Cell>] {
         &self.cells
-    }
-
-    pub fn cols(&self) -> usize {
-        self.cols
     }
 
     pub fn cursor_pos(&self) -> (u16, u16) {

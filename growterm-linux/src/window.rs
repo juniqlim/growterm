@@ -45,10 +45,6 @@ impl MacWindow {
         (size.width.max(1), size.height.max(1))
     }
 
-    pub fn backing_scale_factor(&self) -> f64 {
-        self.window.scale_factor()
-    }
-
     pub fn request_redraw(&self) {
         self.window.request_redraw();
     }
@@ -100,11 +96,6 @@ impl MacWindow {
 
     pub fn title_bar_height(&self) -> f64 {
         0.0
-    }
-
-    pub fn set_position(&self, x: f64, y: f64) {
-        self.window
-            .set_outer_position(PhysicalPosition::new(x as i32, y as i32));
     }
 
     /// Hand this window's app thread an event.

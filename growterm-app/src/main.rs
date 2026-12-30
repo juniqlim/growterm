@@ -7,7 +7,6 @@ mod search_mode;
 mod pomodoro;
 mod platform;
 mod response_timer;
-#[allow(dead_code)]
 mod selection;
 mod tab;
 mod url;

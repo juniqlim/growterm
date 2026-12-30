@@ -293,7 +293,6 @@ impl TabManager {
         self.tabs.get_mut(self.active)
     }
 
-    #[allow(dead_code)]
     pub fn active_index(&self) -> usize {
         self.active
     }
@@ -302,11 +301,6 @@ impl TabManager {
         self.tabs.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.tabs.is_empty()
-    }
-
-    #[allow(dead_code)]
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
     }
@@ -1413,7 +1407,6 @@ mod tests {
     #[test]
     fn new_manager_is_empty() {
         let mgr = TabManager::new();
-        assert!(mgr.is_empty());
         assert_eq!(mgr.tab_count(), 0);
         assert!(mgr.active_tab().is_none());
     }
@@ -1551,7 +1544,7 @@ mod tests {
         mgr.add_tab(dummy_tab());
         let removed = mgr.close_active();
         assert!(removed.is_some());
-        assert!(mgr.is_empty());
+        assert_eq!(mgr.tab_count(), 0);
     }
 
     #[test]
@@ -2065,7 +2058,7 @@ mod tests {
         let ids: Vec<u64> = mgr.tabs().iter().map(|t| t.id).collect();
         let taken: Vec<u64> = mgr.take_all().iter().map(|t| t.id).collect();
         assert_eq!(taken, ids);
-        assert!(mgr.is_empty());
+        assert_eq!(mgr.tab_count(), 0);
     }
 
     #[test]

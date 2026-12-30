@@ -666,10 +666,6 @@ impl GpuDrawer {
         self.atlas.cell_size()
     }
 
-    pub fn tab_cell_size(&self) -> (f32, f32) {
-        self.tab_atlas.cell_size()
-    }
-
     /// Fixed tab bar height in pixels (independent of body font size).
     pub fn tab_bar_height(&self) -> f32 {
         let (_, tab_ch) = self.tab_atlas.cell_size();

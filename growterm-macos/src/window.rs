@@ -282,10 +282,6 @@ impl MacWindow {
         });
     }
 
-    pub fn ns_window(&self) -> &NSWindow {
-        &self.ns_window
-    }
-
     pub fn set_pointing_hand_cursor(&self, enabled: bool) {
         use std::sync::atomic::Ordering;
         crate::view::POINTING_HAND_CURSOR.store(enabled, Ordering::Relaxed);

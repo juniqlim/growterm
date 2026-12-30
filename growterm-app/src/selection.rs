@@ -61,26 +61,6 @@ impl Selection {
         let screen_ec = if er < view_end { ec } else { u16::MAX };
         Some(((screen_sr, screen_sc), (screen_er, screen_ec)))
     }
-
-    pub fn contains(&self, row: u32, col: u16) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        let ((sr, sc), (er, ec)) = self.normalized();
-        if row < sr || row > er {
-            return false;
-        }
-        if sr == er {
-            return col >= sc && col <= ec;
-        }
-        if row == sr {
-            return col >= sc;
-        }
-        if row == er {
-            return col <= ec;
-        }
-        true
-    }
 }
 
 pub fn pixel_to_cell(x: f32, y: f32, cell_w: f32, cell_h: f32) -> (u16, u16) {
@@ -134,39 +114,6 @@ fn collect_line_text(line: &[Cell]) -> String {
         }
     }
     text
-}
-
-pub fn extract_text(cells: &[Vec<Cell>], selection: &Selection) -> String {
-    if selection.is_empty() {
-        return String::new();
-    }
-    let ((sr, sc), (er, ec)) = selection.normalized();
-    let mut result = String::new();
-
-    for row in sr..=er {
-        let row_idx = row as usize;
-        if row_idx >= cells.len() {
-            break;
-        }
-        let line = &cells[row_idx];
-        let col_start = if row == sr { sc as usize } else { 0 };
-        let col_end = if row == er {
-            (ec as usize + 1).min(line.len())
-        } else {
-            line.len()
-        };
-
-        let line_text = collect_cells_text(line, col_start, col_end);
-        result.push_str(line_text.trim_end());
-
-        if row < er {
-            // Skip newline for soft-wrapped rows (last cell is non-space/non-null)
-            if !is_row_wrapped(line) {
-                result.push('\n');
-            }
-        }
-    }
-    result
 }
 
 /// Claude Code draws its input as a box: a `─` separator, a `❯` prompt row
@@ -250,17 +197,6 @@ pub fn input_line_text(grid: &growterm_grid::Grid) -> (String, u16, u16) {
         }
     }
     (text, start as u16, end as u16)
-}
-
-/// Extract the text of the cursor line from the grid (trailing whitespace trimmed).
-pub fn cursor_line_text(grid: &growterm_grid::Grid) -> String {
-    let (cursor_row, _) = grid.cursor_pos();
-    let cells = grid.cells();
-    let row = cursor_row as usize;
-    if row >= cells.len() {
-        return String::new();
-    }
-    collect_line_text(&cells[row]).trim_end().to_string()
 }
 
 /// Extract text using absolute row coordinates from scrollback + screen cells.
@@ -492,85 +428,6 @@ pub fn find_url_hover_ranges(
     ranges
 }
 
-/// Build a logical line by concatenating soft-wrapped rows around `abs_row`.
-/// Returns (combined_text, combined_cells, first_abs_row, char_offset_of_target_row).
-pub fn build_logical_line(
-    grid: &growterm_grid::Grid,
-    abs_row: u32,
-) -> (String, Vec<Cell>, u32, usize) {
-    let (first, last) = logical_line_rows(grid, abs_row);
-
-    let mut combined_text = String::new();
-    let mut combined_cells: Vec<Cell> = Vec::new();
-    let mut char_offset = 0;
-
-    for row in first..=last {
-        let cells = row_cells_absolute(grid, row);
-        let text = collect_line_text(&cells);
-        if row == abs_row {
-            char_offset = combined_text.chars().count();
-        }
-        combined_text.push_str(&text);
-        combined_cells.extend(cells.iter().cloned());
-    }
-
-    (combined_text, combined_cells, first, char_offset)
-}
-
-/// Convert a char range in a logical (multi-row) line back to per-row (abs_row, start_cell_col, end_cell_col).
-pub fn logical_range_to_row_ranges(
-    logical_cells: &[Cell],
-    first_row: u32,
-    cols: usize,
-    char_start: usize,
-    char_end: usize,
-) -> Vec<(u32, u16, u16)> {
-    // Walk logical_cells to map char indices to (row, cell_col)
-    let mut result = Vec::new();
-    let mut char_idx = 0;
-    let mut cell_idx = 0;
-
-    // Find the cell index for char_start and char_end
-    let mut start_cell = 0;
-    let mut end_cell = 0;
-    while cell_idx < logical_cells.len() && char_idx < char_end {
-        if char_idx == char_start {
-            start_cell = cell_idx;
-        }
-        if logical_cells[cell_idx].flags.contains(CellFlags::WIDE_CHAR) {
-            cell_idx += 2;
-        } else {
-            cell_idx += 1;
-        }
-        char_idx += 1;
-        if char_idx == char_end {
-            end_cell = cell_idx;
-        }
-    }
-    if char_idx == char_start {
-        start_cell = cell_idx;
-    }
-    if char_idx >= char_end && end_cell == 0 {
-        end_cell = cell_idx;
-    }
-
-    // Now split the cell range [start_cell..end_cell] into per-row segments
-    let first_row_of_range = start_cell / cols;
-    let last_row_of_range = if end_cell == 0 { 0 } else { (end_cell - 1) / cols };
-
-    for row_offset in first_row_of_range..=last_row_of_range {
-        let row_start_cell = row_offset * cols;
-        let row_end_cell = (row_offset + 1) * cols;
-        let seg_start = start_cell.max(row_start_cell) - row_start_cell;
-        let seg_end = end_cell.min(row_end_cell) - row_start_cell;
-        if seg_start < seg_end {
-            result.push((first_row + row_offset as u32, seg_start as u16, seg_end as u16));
-        }
-    }
-
-    result
-}
-
 /// Get cell slice for an absolute row (scrollback + screen).
 pub fn row_cells_absolute(grid: &growterm_grid::Grid, abs_row: u32) -> Vec<Cell> {
     let scrollback = grid.scrollback();
@@ -624,55 +481,6 @@ mod tests {
         assert_eq!(pixel_to_cell(-5.0, -10.0, 10.0, 20.0), (0, 0));
     }
 
-    #[test]
-    fn contains_single_row() {
-        let mut sel = Selection::default();
-        sel.start = (0, 2);
-        sel.end = (0, 5);
-        assert!(!sel.contains(0, 1));
-        assert!(sel.contains(0, 2));
-        assert!(sel.contains(0, 3));
-        assert!(sel.contains(0, 5));
-        assert!(!sel.contains(0, 6));
-        assert!(!sel.contains(1, 3));
-    }
-
-    #[test]
-    fn contains_multi_row() {
-        let mut sel = Selection::default();
-        sel.start = (1, 3);
-        sel.end = (3, 2);
-        assert!(!sel.contains(0, 5));
-        assert!(!sel.contains(1, 2));
-        assert!(sel.contains(1, 3));
-        assert!(sel.contains(1, 10));
-        assert!(sel.contains(2, 0));
-        assert!(sel.contains(2, 50));
-        assert!(sel.contains(3, 0));
-        assert!(sel.contains(3, 2));
-        assert!(!sel.contains(3, 3));
-        assert!(!sel.contains(4, 0));
-    }
-
-    #[test]
-    fn contains_reversed_selection() {
-        let mut sel = Selection::default();
-        sel.start = (3, 2);
-        sel.end = (1, 3);
-        assert!(sel.contains(1, 3));
-        assert!(sel.contains(2, 0));
-        assert!(sel.contains(3, 2));
-        assert!(!sel.contains(3, 3));
-    }
-
-    #[test]
-    fn contains_empty_selection() {
-        let mut sel = Selection::default();
-        sel.start = (1, 1);
-        sel.end = (1, 1);
-        assert!(!sel.contains(1, 1));
-    }
-
     fn make_cells(lines: &[&str]) -> Vec<Vec<Cell>> {
         lines
             .iter()
@@ -715,65 +523,81 @@ mod tests {
             .collect()
     }
 
+    /// A grid exactly as wide as the widest line, with `lines` on its rows.
+    fn grid_of(lines: &[&str]) -> growterm_grid::Grid {
+        use growterm_types::TerminalCommand;
+        use unicode_width::UnicodeWidthStr;
+
+        let cols = lines.iter().map(|l| l.width()).max().unwrap() as u16;
+        let mut grid = growterm_grid::Grid::new(cols, lines.len() as u16);
+        for (i, line) in lines.iter().enumerate() {
+            grid.apply(&TerminalCommand::CursorPosition { row: i as u16 + 1, col: 1 });
+            for c in line.chars() {
+                grid.apply(&TerminalCommand::Print(c));
+            }
+        }
+        grid
+    }
+
     #[test]
     fn extract_text_single_line() {
-        let cells = make_cells(&["Hello World"]);
+        let grid = grid_of(&["Hello World"]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (0, 4);
-        assert_eq!(extract_text(&cells, &sel), "Hello");
+        assert_eq!(extract_text_absolute(&grid, &sel), "Hello");
     }
 
     #[test]
     fn extract_text_multi_line() {
-        let cells = make_cells(&["Hello  ", "World  "]);
+        let grid = grid_of(&["Hello  ", "World  "]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (1, 4);
-        assert_eq!(extract_text(&cells, &sel), "Hello\nWorld");
+        assert_eq!(extract_text_absolute(&grid, &sel), "Hello\nWorld");
     }
 
     #[test]
     fn extract_text_trims_trailing_spaces() {
-        let cells = make_cells(&["Hi   "]);
+        let grid = grid_of(&["Hi   "]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (0, 4);
-        assert_eq!(extract_text(&cells, &sel), "Hi");
+        assert_eq!(extract_text_absolute(&grid, &sel), "Hi");
     }
 
     #[test]
     fn extract_text_empty_selection() {
-        let cells = make_cells(&["Hello"]);
+        let grid = grid_of(&["Hello"]);
         let sel = Selection::default();
-        assert_eq!(extract_text(&cells, &sel), "");
+        assert_eq!(extract_text_absolute(&grid, &sel), "");
     }
 
     #[test]
     fn extract_text_wide_chars_no_spaces() {
-        let cells = make_cells_with_wide(&["안녕하세요"]);
+        let grid = grid_of(&["안녕하세요"]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (0, 9);
-        assert_eq!(extract_text(&cells, &sel), "안녕하세요");
+        assert_eq!(extract_text_absolute(&grid, &sel), "안녕하세요");
     }
 
     #[test]
     fn extract_text_mixed_ascii_and_wide() {
-        let cells = make_cells_with_wide(&["Hi한글ok"]);
+        let grid = grid_of(&["Hi한글ok"]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (0, 7);
-        assert_eq!(extract_text(&cells, &sel), "Hi한글ok");
+        assert_eq!(extract_text_absolute(&grid, &sel), "Hi한글ok");
     }
 
     #[test]
     fn extract_text_partial_line() {
-        let cells = make_cells(&["Hello World"]);
+        let grid = grid_of(&["Hello World"]);
         let mut sel = Selection::default();
         sel.start = (0, 6);
         sel.end = (0, 10);
-        assert_eq!(extract_text(&cells, &sel), "World");
+        assert_eq!(extract_text_absolute(&grid, &sel), "World");
     }
 
     #[test]
@@ -781,25 +605,25 @@ mod tests {
         // Simulate a 10-col terminal with "hello world!" wrapped across 2 rows
         // Row 0: "helloworld" (last char non-space → wrapped)
         // Row 1: "!         "
-        let cells = make_cells(&["helloworld", "!         "]);
+        let grid = grid_of(&["helloworld", "!         "]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (1, 0);
         sel.active = true;
         // Should NOT have a newline between wrapped rows
-        assert_eq!(extract_text(&cells, &sel), "helloworld!");
+        assert_eq!(extract_text_absolute(&grid, &sel), "helloworld!");
     }
 
     #[test]
     fn extract_text_hard_newline_keeps_newline() {
         // Row 0: "hello     " (last char is space → not wrapped, real newline)
         // Row 1: "world     "
-        let cells = make_cells(&["hello     ", "world     "]);
+        let grid = grid_of(&["hello     ", "world     "]);
         let mut sel = Selection::default();
         sel.start = (0, 0);
         sel.end = (1, 4);
         sel.active = true;
-        assert_eq!(extract_text(&cells, &sel), "hello\nworld");
+        assert_eq!(extract_text_absolute(&grid, &sel), "hello\nworld");
     }
 
     #[test]
@@ -883,41 +707,6 @@ mod tests {
         let (text, flash_start, flash_end) = input_line_text(&grid);
         assert_eq!(text, "only line");
         assert_eq!((flash_start, flash_end), (1, 1));
-    }
-
-    #[test]
-    fn cursor_line_text_basic() {
-        use growterm_grid::Grid;
-        use growterm_types::TerminalCommand;
-
-        let mut grid = Grid::new(80, 24);
-        for c in "hello world".chars() {
-            grid.apply(&TerminalCommand::Print(c));
-        }
-        let text = cursor_line_text(&grid);
-        assert_eq!(text, "hello world");
-    }
-
-    #[test]
-    fn cursor_line_text_trims_trailing_spaces() {
-        use growterm_grid::Grid;
-        use growterm_types::TerminalCommand;
-
-        let mut grid = Grid::new(80, 24);
-        for c in "hi".chars() {
-            grid.apply(&TerminalCommand::Print(c));
-        }
-        let text = cursor_line_text(&grid);
-        assert_eq!(text, "hi");
-    }
-
-    #[test]
-    fn cursor_line_text_empty_grid() {
-        use growterm_grid::Grid;
-
-        let grid = Grid::new(80, 24);
-        let text = cursor_line_text(&grid);
-        assert_eq!(text, "");
     }
 
     #[test]
@@ -1007,68 +796,9 @@ mod tests {
     }
 
     #[test]
-    fn logical_range_to_row_ranges_single_row() {
-        // 10 cols per row, URL "https://x.c" at chars 0..11 on single row
-        let cells = make_cells(&["https://x.c"]);
-        let result = logical_range_to_row_ranges(&cells[0], 5, 11, 0, 11);
-        assert_eq!(result, vec![(5, 0, 11)]);
-    }
-
-    #[test]
-    fn logical_range_to_row_ranges_two_rows() {
-        // 5 cols per row, logical line = "abchttps://x" (12 chars, 12 cells)
-        // Row 0 (first_row=10): cells 0..5 = "abcht"
-        // Row 1 (first_row=11): cells 5..10 = "tps:/"
-        // Row 2 (first_row=12): cells 10..12 = "/x"
-        // URL "https://x" starts at char 3, ends at char 12 → cells 3..12
-        let mut all_cells: Vec<Cell> = Vec::new();
-        for c in "abchttps://x".chars() {
-            all_cells.push(Cell {
-                character: c,
-                fg: Color::Default,
-                bg: Color::Default,
-                underline_color: Color::Default,
-                flags: CellFlags::empty(),
-            });
-        }
-        let result = logical_range_to_row_ranges(&all_cells, 10, 5, 3, 12);
-        // Row 10: cells 3..5
-        // Row 11: cells 0..5
-        // Row 12: cells 0..2
-        assert_eq!(result, vec![(10, 3, 5), (11, 0, 5), (12, 0, 2)]);
-    }
-
-    #[test]
-    fn build_logical_line_wrapped_url() {
-        use growterm_grid::Grid;
-        use growterm_types::TerminalCommand;
-
-        // 10-col terminal, print "https://example.com/path" (24 chars, wraps across 3 rows)
-        let mut grid = Grid::new(10, 5);
-        for c in "https://example.com/path".chars() {
-            grid.apply(&TerminalCommand::Print(c));
-        }
-        // Row 0: "https://ex" (wrapped)
-        // Row 1: "ample.com/" (wrapped)
-        // Row 2: "path      "
-
-        let (text, _cells, first_row, offset) = build_logical_line(&grid, 0);
-        assert!(text.starts_with("https://ex"));
-        assert_eq!(first_row, 0);
-        assert_eq!(offset, 0);
-
-        // Clicking on row 1 should also find the full URL
-        let (text1, _cells1, first_row1, offset1) = build_logical_line(&grid, 1);
-        assert_eq!(first_row1, 0);
-        assert_eq!(offset1, 10); // 10 chars in row 0
-        assert!(text1.contains("https://"));
-    }
-
-    #[test]
     fn wrapped_url_find_url_at_from_any_row() {
         use growterm_grid::Grid;
         use growterm_types::TerminalCommand;
-        use crate::url;
 
         // 20-col terminal, URL = "https://example.com/very/long/path/here" (39 chars)
         // Row 0: "https://example.com/" (20 chars, wrapped)
@@ -1079,18 +809,11 @@ mod tests {
             grid.apply(&TerminalCommand::Print(c));
         }
 
-        let (text, _cells, _first, offset) = build_logical_line(&grid, 0);
-
         // From row 0, col 5 (inside URL)
-        let logical_col = offset + 5;
-        let found = url::find_url_at(&text, logical_col);
-        assert_eq!(found, Some(url_str));
+        assert_eq!(find_url_at_logical(&grid, 0, 5).as_deref(), Some(url_str));
 
         // From row 1, col 3 (inside "very/long/..." part)
-        let (text1, _cells1, _first1, offset1) = build_logical_line(&grid, 1);
-        let logical_col1 = offset1 + 3;
-        let found1 = url::find_url_at(&text1, logical_col1);
-        assert_eq!(found1, Some(url_str));
+        assert_eq!(find_url_at_logical(&grid, 1, 3).as_deref(), Some(url_str));
     }
 
     #[test]

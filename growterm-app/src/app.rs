@@ -10,17 +10,6 @@ use crate::platform::{AppEvent, MacWindow, Modifiers};
 
 use crate::config::CopyModeAction;
 
-#[allow(dead_code)]
-fn debug_log(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/growterm-url-debug.log")
-    {
-        let _ = writeln!(f, "{}", msg);
-    }
-}
-
 /// Freeze diagnostic logger — writes directly to ~/.config/growterm/freeze.log.
 /// Truncates the file every 200 lines to keep only recent events.
 struct FreezeLog {
