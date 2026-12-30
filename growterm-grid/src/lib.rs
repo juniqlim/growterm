@@ -1,19 +1,9 @@
+pub mod debug_log;
+
 use growterm_types::{Cell, CellFlags, Color, TerminalCommand};
 use unicode_width::UnicodeWidthChar;
-use std::io::Write;
 
 const MAX_SCROLLBACK: usize = 10_000;
-
-// 디버깅 시 /Users/juniq/growterm-debug.log 에 로그 남길 때 사용
-fn debug_log(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/Users/juniq/growterm-debug.log")
-    {
-        let _ = writeln!(f, "{}", msg);
-    }
-}
 
 struct SavedScreen {
     cells: Vec<Vec<Cell>>,
@@ -86,11 +76,6 @@ impl Grid {
     }
 
     pub fn apply(&mut self, cmd: &TerminalCommand) {
-        use std::sync::atomic::{AtomicBool, Ordering as AO};
-        static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
-        if !LOGGED_ONCE.swap(true, AO::Relaxed) {
-            debug_log("apply() called - logging works");
-        }
         match cmd {
             TerminalCommand::Print(c) => self.print(*c),
             TerminalCommand::CursorUp(n) => {
@@ -175,13 +160,13 @@ impl Grid {
                 self.set_scroll_region(*top, *bottom);
             }
             TerminalCommand::EnterAltScreen => {
-                debug_log(&format!("EnterAltScreen in_alt={} scrollback={} cells={}", self.in_alt_screen, self.scrollback.len(), self.cells.len()));
+                debug_log::write(|| format!("EnterAltScreen in_alt={} scrollback={} cells={}", self.in_alt_screen, self.scrollback.len(), self.cells.len()));
                 self.enter_alt_screen();
             }
             TerminalCommand::LeaveAltScreen => {
-                debug_log(&format!("LeaveAltScreen in_alt={} scrollback={} cells={}", self.in_alt_screen, self.scrollback.len(), self.cells.len()));
+                debug_log::write(|| format!("LeaveAltScreen in_alt={} scrollback={} cells={}", self.in_alt_screen, self.scrollback.len(), self.cells.len()));
                 self.leave_alt_screen();
-                debug_log(&format!("  after leave: scrollback={} scroll_offset={}", self.scrollback.len(), self.scroll_offset));
+                debug_log::write(|| format!("  after leave: scrollback={} scroll_offset={}", self.scrollback.len(), self.scroll_offset));
             }
             TerminalCommand::EraseInLine(mode) => self.erase_in_line(*mode),
             TerminalCommand::EraseInDisplay(mode) => self.erase_in_display(*mode),
@@ -538,7 +523,7 @@ impl Grid {
             return std::borrow::Cow::Borrowed(&self.cells);
         }
         if self.in_alt_screen {
-            debug_log(&format!("WARNING: visible_cells with scroll_offset={} in alt screen, scrollback={}", self.scroll_offset, self.scrollback.len()));
+            debug_log::write(|| format!("WARNING: visible_cells with scroll_offset={} in alt screen, scrollback={}", self.scroll_offset, self.scrollback.len()));
         }
         let sb_len = self.scrollback.len();
         let sb_start = sb_len.saturating_sub(self.scroll_offset);

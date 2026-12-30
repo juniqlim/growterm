@@ -82,6 +82,15 @@ fn main() {
         return;
     }
 
+    // Off by default. In the app bundle:
+    // `open -n -a growTerm --args --debug-log`
+    if std::env::args().skip(1).any(|arg| arg == "--debug-log") {
+        let path = config::config_dir().join("debug.log");
+        if let Err(e) = growterm_grid::debug_log::enable(&path) {
+            eprintln!("growterm: cannot open {}: {e}", path.display());
+        }
+    }
+
     let config = config::Config::load();
     let window_size = config.window_size();
     let window_position = config.window_position();
