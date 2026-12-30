@@ -5,6 +5,7 @@ use std::time::Duration;
 #[path = "../../growterm-pty/src/test_shell.rs"]
 pub mod test_shell;
 
+pub mod driver;
 pub mod frame;
 
 /// This package is excluded from the workspace, so cargo has to be pointed at

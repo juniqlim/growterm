@@ -329,6 +329,7 @@ pub fn launch_window(
     start_dir: Option<std::path::PathBuf>,
 ) {
     let (width, height) = window.inner_size();
+    let rx = crate::test_driver::attach(rx);
     let font_path = resolve_font_path(&config.font_family);
     let font_size = config.font_size;
     let drawer = GpuDrawer::new(window.clone(), width, height, font_size, font_path.as_deref());
@@ -594,8 +595,18 @@ pub fn run(
     let mut flog = FreezeLog::new();
     let mut cwd_checked_at = Instant::now();
     const CWD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+    let test_state_path = crate::test_driver::state_path();
+    let mut last_test_state = String::new();
 
     loop {
+        // 앞 이벤트의 처리가 모두 끝난 상태만 적힌다.
+        if let Some(path) = &test_state_path {
+            let state = describe_state(&window, &drawer, &tabs, &sel, title_bar_height);
+            if state != last_test_state {
+                write_whole(&path.to_string_lossy(), state.as_bytes());
+                last_test_state = state;
+            }
+        }
         if let Some(f) = flog.as_mut() { f.log("waiting_event"); }
         let event = if let Some(evt) = deferred.take() {
             evt
@@ -1703,6 +1714,42 @@ fn dump_active_tab(
         dump.push('\n');
     }
     Some(dump)
+}
+
+/// 테스트가 확인할 창의 상태. 위치는 모두 물리 픽셀이다.
+fn describe_state(
+    window: &MacWindow,
+    drawer: &GpuDrawer,
+    tabs: &TabManager,
+    sel: &Selection,
+    title_bar_height: f32,
+) -> String {
+    let Some(tab) = tabs.active_tab() else { return String::new() };
+    let state = tab.terminal.lock_recover();
+    let grid = &state.grid;
+    let (cell_w, cell_h) = drawer.cell_size();
+    let bar_h = drawer.tab_bar_height();
+    let content_y = tabs.mouse_y_offset(bar_h, title_bar_height, crate::tab::slides_under_title_bar(grid));
+    let ids: Vec<String> = tabs.tabs().iter().map(|t| t.id.to_string()).collect();
+    let mut text = format!(
+        "window_width:{}\ncell:{cell_w},{cell_h}\ntab_bar:{},{bar_h}\ncontent_y:{content_y}\n\
+         grid:{},{}\ntabs:{}\nactive:{}\nmouse_mode:{}\nscroll:{}\nselection:{}\nscreen:\n",
+        window.inner_size().0,
+        tabs.tab_bar_y(title_bar_height),
+        grid.cells().first().map_or(0, Vec::len),
+        grid.cells().len(),
+        ids.join(","),
+        tab.id,
+        tab.mouse_mode.load(Ordering::Relaxed),
+        grid.scroll_offset(),
+        selection::extract_text_absolute(grid, sel).replace('\n', "\\n"),
+    );
+    for row in grid.cells() {
+        let line: String = row.iter().map(|c| c.character).collect();
+        text.push_str(line.trim_end_matches(['\0', ' ']));
+        text.push('\n');
+    }
+    text
 }
 
 /// Replace a file in one step, so a reader never sees half of it.

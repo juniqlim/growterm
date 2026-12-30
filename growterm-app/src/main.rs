@@ -10,6 +10,7 @@ mod response_timer;
 mod selection;
 mod shortcuts;
 mod tab;
+mod test_driver;
 mod url;
 mod window_registry;
 mod zoom;
