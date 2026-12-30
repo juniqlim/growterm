@@ -1740,31 +1740,6 @@ fn reap_in_background(mut child: std::process::Child) {
     });
 }
 
-/// 별도 프로세스로 새 인스턴스를 띄운다. 같은-프로세스 멀티창 도입 후 미사용이나,
-/// 완전 격리된 인스턴스가 필요할 때를 위해 보존한다.
-#[allow(dead_code)]
-fn spawn_new_window() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe = exe.canonicalize().unwrap_or(exe);
-    let exe_str = exe.to_string_lossy();
-
-    if let Some(idx) = exe_str.find(".app/") {
-        // Inside .app bundle — use `open -n` to launch a new instance
-        let app_path = &exe_str[..idx + 4]; // include ".app"
-        if let Ok(child) = std::process::Command::new("open")
-            .args(["-n", app_path])
-            .spawn()
-        {
-            reap_in_background(child);
-        }
-    } else {
-        // Dev environment — run binary directly
-        if let Ok(child) = std::process::Command::new(exe).spawn() {
-            reap_in_background(child);
-        }
-    }
-}
-
 /// The screen as text for the tests, or `None` while it is still empty.
 fn dump_active_tab(
     tabs: &TabManager,
