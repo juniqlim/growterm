@@ -320,23 +320,11 @@ impl Config {
         };
 
         Self {
-            font_family: default_font_family(),
-            font_size: default_font_size(),
             pomodoro: read_bool("pomodoro_enabled", false),
-            pomodoro_work_seconds: default_pomodoro_work_seconds(),
-            pomodoro_break_seconds: default_pomodoro_break_seconds(),
             response_timer: read_bool("response_timer_enabled", false),
             coaching: read_bool("coaching_enabled", true),
             transparent_tab_bar: read_bool("transparent_tab_bar", false),
-            header_opacity: default_header_opacity(),
-            unfocused_tint: default_unfocused_tint(),
-            unfocused_tint_color: default_unfocused_tint_color(),
-            coaching_command: None,
-            copy_mode_keys: CopyModeKeys::default(),
-            window_width: None,
-            window_height: None,
-            window_x: None,
-            window_y: None,
+            ..Self::default()
         }
     }
 

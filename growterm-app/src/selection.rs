@@ -97,7 +97,7 @@ fn collect_cells_text(line: &[Cell], col_start: usize, col_end: usize) -> String
 }
 
 /// Extract full line text, replacing null chars with spaces and skipping wide-char spacers.
-fn collect_line_text(line: &[Cell]) -> String {
+pub fn collect_line_text(line: &[Cell]) -> String {
     let mut text = String::new();
     let mut col = 0;
     while col < line.len() {
@@ -205,21 +205,10 @@ pub fn extract_text_absolute(grid: &growterm_grid::Grid, selection: &Selection) 
         return String::new();
     }
     let ((sr, sc), (er, ec)) = selection.normalized();
-    let scrollback = grid.scrollback();
-    let screen = grid.cells();
-    let sb_len = scrollback.len() as u32;
     let mut result = String::new();
 
     for row in sr..=er {
-        let line: &[Cell] = if row < sb_len {
-            &scrollback[row as usize]
-        } else {
-            let screen_row = (row - sb_len) as usize;
-            if screen_row >= screen.len() {
-                break;
-            }
-            &screen[screen_row]
-        };
+        let Some(line) = row_absolute(grid, row) else { break };
         let col_start = if row == sr { sc as usize } else { 0 };
         let col_end = if row == er {
             (ec as usize + 1).min(line.len())
@@ -241,21 +230,7 @@ pub fn extract_text_absolute(grid: &growterm_grid::Grid, selection: &Selection) 
 
 /// Extract a single row's text using absolute row coordinate (scrollback + screen).
 pub fn row_text_absolute(grid: &growterm_grid::Grid, abs_row: u32) -> String {
-    let scrollback = grid.scrollback();
-    let screen = grid.cells();
-    let sb_len = scrollback.len() as u32;
-
-    let line: &[Cell] = if abs_row < sb_len {
-        &scrollback[abs_row as usize]
-    } else {
-        let screen_row = (abs_row - sb_len) as usize;
-        if screen_row >= screen.len() {
-            return String::new();
-        }
-        &screen[screen_row]
-    };
-
-    collect_line_text(line)
+    row_absolute(grid, abs_row).map(collect_line_text).unwrap_or_default()
 }
 
 /// Convert cell column (wide char = 2 cols) to char index (wide char = 1).
@@ -304,8 +279,8 @@ fn logical_line_rows(grid: &growterm_grid::Grid, abs_row: u32) -> (u32, u32) {
 
     let mut first = abs_row;
     while first > 0 {
-        let prev_cells = row_cells_absolute(grid, first - 1);
-        if is_row_wrapped(&prev_cells) {
+        let prev_cells = row_absolute(grid, first - 1).unwrap_or_default();
+        if is_row_wrapped(prev_cells) {
             first -= 1;
         } else {
             break;
@@ -314,8 +289,8 @@ fn logical_line_rows(grid: &growterm_grid::Grid, abs_row: u32) -> (u32, u32) {
 
     let mut last = abs_row;
     loop {
-        let cells = row_cells_absolute(grid, last);
-        if last >= total_rows.saturating_sub(1) || !is_row_wrapped(&cells) {
+        let cells = row_absolute(grid, last).unwrap_or_default();
+        if last >= total_rows.saturating_sub(1) || !is_row_wrapped(cells) {
             break;
         }
         last += 1;
@@ -337,8 +312,8 @@ fn build_url_logical_line(
     let mut logical_col = 0;
 
     for row in first..=last {
-        let cells = row_cells_absolute(grid, row);
-        let text = collect_line_text(&cells);
+        let cells = row_absolute(grid, row).unwrap_or_default();
+        let text = collect_line_text(cells);
 
         let (effective, leading_chars) = if row == first {
             (text.as_str(), 0usize)
@@ -350,7 +325,7 @@ fn build_url_logical_line(
         };
 
         if row == abs_row {
-            let char_col_in_row = cell_col_to_char_index(&cells, cell_col);
+            let char_col_in_row = cell_col_to_char_index(cells, cell_col);
             logical_col = stripped_text.chars().count()
                 + char_col_in_row.saturating_sub(leading_chars);
         }
@@ -396,8 +371,8 @@ pub fn find_url_hover_ranges(
             break;
         }
 
-        let cells = row_cells_absolute(grid, row);
-        let text = collect_line_text(&cells);
+        let cells = row_absolute(grid, row).unwrap_or_default();
+        let text = collect_line_text(cells);
         let text_chars: Vec<char> = text.chars().collect();
 
         let mut start_char_idx: Option<usize> = None;
@@ -419,8 +394,8 @@ pub fn find_url_hover_ranges(
         }
 
         if let Some(sci) = start_char_idx {
-            let start_cell = char_index_to_cell_col(&cells, sci) as u16;
-            let end_cell = char_index_to_cell_col(&cells, end_char_idx) as u16;
+            let start_cell = char_index_to_cell_col(cells, sci) as u16;
+            let end_cell = char_index_to_cell_col(cells, end_char_idx) as u16;
             ranges.push((row, start_cell, end_cell));
         }
     }
@@ -428,21 +403,15 @@ pub fn find_url_hover_ranges(
     ranges
 }
 
-/// Get cell slice for an absolute row (scrollback + screen).
-pub fn row_cells_absolute(grid: &growterm_grid::Grid, abs_row: u32) -> Vec<Cell> {
+/// The cells of an absolute row (scrollback + screen), or `None` past the last one.
+pub fn row_absolute(grid: &growterm_grid::Grid, abs_row: u32) -> Option<&[Cell]> {
+    let row = abs_row as usize;
     let scrollback = grid.scrollback();
-    let screen = grid.cells();
-    let sb_len = scrollback.len() as u32;
-    if abs_row < sb_len {
-        scrollback[abs_row as usize].clone()
-    } else {
-        let screen_row = (abs_row - sb_len) as usize;
-        if screen_row >= screen.len() {
-            Vec::new()
-        } else {
-            screen[screen_row].clone()
-        }
-    }
+    let line = match row.checked_sub(scrollback.len()) {
+        None => scrollback.get(row),
+        Some(screen_row) => grid.cells().get(screen_row),
+    };
+    line.map(Vec::as_slice)
 }
 
 #[cfg(test)]

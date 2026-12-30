@@ -8,27 +8,21 @@ pub fn find_url_at(text: &str, col: usize) -> Option<&str> {
 
 /// Find all URLs in the text.
 pub fn find_all_urls(text: &str) -> Vec<&str> {
-    let mut urls = Vec::new();
+    url_ranges(text).map(|(start, end)| &text[start..end]).collect()
+}
+
+/// Byte ranges of the URLs in the text, left to right.
+fn url_ranges(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut search_start = 0;
-    loop {
+    std::iter::from_fn(move || {
         let rest = &text[search_start..];
-        let https_pos = rest.find("https://");
-        let http_pos = rest.find("http://");
-        let offset = match (https_pos, http_pos) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => break,
-        };
-        let url_start = search_start + offset;
-        let url_end = find_url_end(text, url_start);
-        urls.push(&text[url_start..url_end]);
-        search_start = if url_end > url_start { url_end } else { url_start + 1 };
-        if search_start >= text.len() {
-            break;
-        }
-    }
-    urls
+        let offset = [rest.find("https://"), rest.find("http://")].into_iter().flatten().min()?;
+        let start = search_start + offset;
+        // Never empty: the scheme itself is part of the URL.
+        let end = find_url_end(text, start);
+        search_start = end;
+        Some((start, end))
+    })
 }
 
 /// Convert character index to byte offset. Returns None if out of bounds.
@@ -51,31 +45,7 @@ fn char_to_byte(text: &str, char_idx: usize) -> Option<usize> {
 
 /// Find the byte range of a URL at the given byte offset.
 fn find_url_byte_range_at(text: &str, col: usize) -> Option<(usize, usize)> {
-    let mut search_start = 0;
-    loop {
-        let rest = &text[search_start..];
-        let https_pos = rest.find("https://");
-        let http_pos = rest.find("http://");
-        let offset = match (https_pos, http_pos) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return None,
-        };
-
-        let url_start = search_start + offset;
-        let url_end = find_url_end(text, url_start);
-
-        if col >= url_start && col < url_end {
-            return Some((url_start, url_end));
-        }
-
-        search_start = if url_end > url_start { url_end } else { url_start + 1 };
-
-        if search_start >= text.len() {
-            return None;
-        }
-    }
+    url_ranges(text).find(|&(start, end)| col >= start && col < end)
 }
 
 fn find_url_end(text: &str, start: usize) -> usize {

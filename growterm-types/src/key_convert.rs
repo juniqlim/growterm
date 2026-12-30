@@ -90,41 +90,41 @@ pub fn char_to_keycode(s: &str) -> Option<u16> {
     }
 }
 
-/// macOS keycode + characters → growterm_types::KeyEvent 변환
+/// macOS keycode + characters → crate::KeyEvent 변환
 pub fn convert_key(
     keycode: u16,
     characters: Option<&str>,
     modifiers: Modifiers,
-) -> Option<growterm_types::KeyEvent> {
+) -> Option<crate::KeyEvent> {
     let mods = convert_modifiers(modifiers);
 
     let key = match keycode {
-        keycode::RETURN => growterm_types::Key::Enter,
-        keycode::TAB => growterm_types::Key::Tab,
-        keycode::ESCAPE => growterm_types::Key::Escape,
-        keycode::DELETE => growterm_types::Key::Backspace,
-        keycode::FORWARD_DELETE => growterm_types::Key::Delete,
-        keycode::F1 => growterm_types::Key::F1,
-        keycode::F2 => growterm_types::Key::F2,
-        keycode::F3 => growterm_types::Key::F3,
-        keycode::F4 => growterm_types::Key::F4,
-        keycode::F5 => growterm_types::Key::F5,
-        keycode::F6 => growterm_types::Key::F6,
-        keycode::F7 => growterm_types::Key::F7,
-        keycode::F8 => growterm_types::Key::F8,
-        keycode::F9 => growterm_types::Key::F9,
-        keycode::F10 => growterm_types::Key::F10,
-        keycode::F11 => growterm_types::Key::F11,
-        keycode::F12 => growterm_types::Key::F12,
-        keycode::UP_ARROW => growterm_types::Key::ArrowUp,
-        keycode::DOWN_ARROW => growterm_types::Key::ArrowDown,
-        keycode::LEFT_ARROW => growterm_types::Key::ArrowLeft,
-        keycode::RIGHT_ARROW => growterm_types::Key::ArrowRight,
-        keycode::HOME => growterm_types::Key::Home,
-        keycode::END => growterm_types::Key::End,
-        keycode::PAGE_UP => growterm_types::Key::PageUp,
-        keycode::PAGE_DOWN => growterm_types::Key::PageDown,
-        keycode::SPACE => growterm_types::Key::Char(' '),
+        keycode::RETURN => crate::Key::Enter,
+        keycode::TAB => crate::Key::Tab,
+        keycode::ESCAPE => crate::Key::Escape,
+        keycode::DELETE => crate::Key::Backspace,
+        keycode::FORWARD_DELETE => crate::Key::Delete,
+        keycode::F1 => crate::Key::F1,
+        keycode::F2 => crate::Key::F2,
+        keycode::F3 => crate::Key::F3,
+        keycode::F4 => crate::Key::F4,
+        keycode::F5 => crate::Key::F5,
+        keycode::F6 => crate::Key::F6,
+        keycode::F7 => crate::Key::F7,
+        keycode::F8 => crate::Key::F8,
+        keycode::F9 => crate::Key::F9,
+        keycode::F10 => crate::Key::F10,
+        keycode::F11 => crate::Key::F11,
+        keycode::F12 => crate::Key::F12,
+        keycode::UP_ARROW => crate::Key::ArrowUp,
+        keycode::DOWN_ARROW => crate::Key::ArrowDown,
+        keycode::LEFT_ARROW => crate::Key::ArrowLeft,
+        keycode::RIGHT_ARROW => crate::Key::ArrowRight,
+        keycode::HOME => crate::Key::Home,
+        keycode::END => crate::Key::End,
+        keycode::PAGE_UP => crate::Key::PageUp,
+        keycode::PAGE_DOWN => crate::Key::PageDown,
+        keycode::SPACE => crate::Key::Char(' '),
         _ => {
             // 문자 키: characters에서 추출
             let c = characters.and_then(|s| {
@@ -138,7 +138,7 @@ pub fn convert_key(
             // 단축키는 한글 입력 상태에서도 영문 자리로 동작해야 한다.
             let shortcut = modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT);
             let letter = if shortcut && is_hangul(c) { ansi_letter(keycode) } else { None };
-            growterm_types::Key::Char(match letter {
+            crate::Key::Char(match letter {
                 Some(l) if modifiers.contains(Modifiers::SHIFT) => l.to_ascii_uppercase(),
                 Some(l) => l,
                 None => c,
@@ -146,7 +146,7 @@ pub fn convert_key(
         }
     };
 
-    Some(growterm_types::KeyEvent {
+    Some(crate::KeyEvent {
         key,
         modifiers: mods,
     })
@@ -189,16 +189,16 @@ fn ansi_letter(keycode: u16) -> Option<char> {
     })
 }
 
-fn convert_modifiers(modifiers: Modifiers) -> growterm_types::Modifiers {
-    let mut mods = growterm_types::Modifiers::empty();
+fn convert_modifiers(modifiers: Modifiers) -> crate::Modifiers {
+    let mut mods = crate::Modifiers::empty();
     if modifiers.contains(Modifiers::CONTROL) {
-        mods |= growterm_types::Modifiers::CTRL;
+        mods |= crate::Modifiers::CTRL;
     }
     if modifiers.contains(Modifiers::ALT) {
-        mods |= growterm_types::Modifiers::ALT;
+        mods |= crate::Modifiers::ALT;
     }
     if modifiers.contains(Modifiers::SHIFT) {
-        mods |= growterm_types::Modifiers::SHIFT;
+        mods |= crate::Modifiers::SHIFT;
     }
     mods
 }
@@ -206,7 +206,7 @@ fn convert_modifiers(modifiers: Modifiers) -> growterm_types::Modifiers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use growterm_types::{Key, KeyEvent, Modifiers as TypeMods};
+    use crate::{Key, KeyEvent, Modifiers as TypeMods};
 
     #[test]
     fn ctrl_letter_works_while_typing_korean() {

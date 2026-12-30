@@ -315,17 +315,21 @@ impl Grid {
     fn scroll_up(&mut self) {
         let row = self.cells.remove(0);
         if !self.in_alt_screen {
-            self.scrollback.push(row);
-            if self.scrollback.len() > MAX_SCROLLBACK {
-                self.scrollback.remove(0);
-                self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
-            }
-            if self.scroll_offset > 0 {
-                self.scroll_offset += 1;
-                self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
-            }
+            self.push_to_scrollback(row);
         }
         self.cells.push(vec![Cell::default(); self.cols]);
+    }
+
+    /// Keep a row that left the top of the screen. A scrolled-back view stays
+    /// on the lines it was showing.
+    fn push_to_scrollback(&mut self, row: Vec<Cell>) {
+        self.scrollback.push(row);
+        if self.scrollback.len() > MAX_SCROLLBACK {
+            self.scrollback.remove(0);
+        }
+        if self.scroll_offset > 0 {
+            self.scroll_offset = (self.scroll_offset + 1).min(self.scrollback.len());
+        }
     }
 
     fn scroll_region_up(&mut self, n: u16) {
@@ -344,15 +348,7 @@ impl Grid {
             let removed = self.cells.remove(top);
             if top == 0 && !self.in_alt_screen {
                 // Line scrolled off the top of screen - save to scrollback
-                self.scrollback.push(removed);
-                if self.scrollback.len() > MAX_SCROLLBACK {
-                    self.scrollback.remove(0);
-                    self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
-                }
-                if self.scroll_offset > 0 {
-                    self.scroll_offset += 1;
-                    self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
-                }
+                self.push_to_scrollback(removed);
             }
             self.cells.insert(bottom - 1, blank.clone());
         }

@@ -4,14 +4,13 @@
 
 mod delegate;
 mod dispatch;
-pub mod event;
-pub mod key_convert;
 #[doc(hidden)]
 pub mod view;
 mod window;
 
-pub use event::{AppEvent, KeyEventType, Modifiers};
-pub use key_convert::convert_key;
+pub use growterm_types::event::{self, AppEvent, Modifiers};
+pub use growterm_types::key_convert::{self, convert_key};
+pub use growterm_types::KeyEventType;
 pub use window::MacWindow;
 
 /// Tabs are switched with Cmd+1~9 here, so labels hint Cmd.

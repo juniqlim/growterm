@@ -10,8 +10,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{Theme, Window, WindowAttributes, WindowId};
 
-use crate::event::{AppEvent, Modifiers};
-use crate::key_convert::physical_keycode_to_app_keycode;
+use crate::{AppEvent, Modifiers};
+use crate::winit_keys::physical_keycode_to_app_keycode;
 
 pub struct MacWindow {
     window: Window,

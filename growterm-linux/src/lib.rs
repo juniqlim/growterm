@@ -1,10 +1,10 @@
 mod config_watch;
-mod event;
-pub mod key_convert;
 mod window;
+mod winit_keys;
 
-pub use event::{AppEvent, KeyEventType, Modifiers};
-pub use key_convert::convert_key;
+pub use growterm_types::event::{AppEvent, Modifiers};
+pub use growterm_types::key_convert::{self, convert_key};
+pub use growterm_types::KeyEventType;
 pub use window::{run, spawn_window, MacWindow};
 
 /// Tabs are switched with Alt+1~9 here, so labels carry the Alt key symbol.

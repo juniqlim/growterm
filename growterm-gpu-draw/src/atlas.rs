@@ -71,12 +71,7 @@ impl GlyphAtlas {
     }
 
     pub fn with_shared_fonts(size: f32, font: Arc<fontdue::Font>, fonts: LazyFonts) -> Self {
-        let metrics = font.metrics('M', size);
-        let line_metrics = font.horizontal_line_metrics(size);
-        let (cell_height, ascent) = match line_metrics {
-            Some(lm) => (lm.new_line_size, lm.ascent),
-            None => (metrics.height as f32, metrics.height as f32 * 0.8),
-        };
+        let (cell_width, cell_height, ascent) = Self::measure(&font, size);
 
         Self {
             font,
@@ -86,8 +81,8 @@ impl GlyphAtlas {
             size,
             cache: HashMap::new(),
             bold_cache: HashMap::new(),
-            cell_width: metrics.advance_width.ceil(),
-            cell_height: cell_height.ceil(),
+            cell_width,
+            cell_height,
             ascent,
             font_candidates: platform_font::candidates,
         }
@@ -151,18 +146,7 @@ impl GlyphAtlas {
 
     pub fn set_font(&mut self, font_path: Option<&str>, size: f32) {
         self.font = Arc::new(Self::load_font(size, font_path));
-        self.size = size;
-        self.cache.clear();
-        self.bold_cache.clear();
-        self.system_font_cache.clear();
-        self.char_to_font_path.clear();
-        let metrics = self.font.metrics('M', size);
-        let line_metrics = self.font.horizontal_line_metrics(size);
-        match line_metrics {
-            Some(lm) => { self.cell_height = lm.new_line_size.ceil(); self.ascent = lm.ascent; }
-            None => { self.cell_height = (metrics.height as f32).ceil(); self.ascent = metrics.height as f32 * 0.8; }
-        }
-        self.cell_width = metrics.advance_width.ceil();
+        self.set_size(size);
     }
 
     pub fn set_size(&mut self, size: f32) {
@@ -171,14 +155,17 @@ impl GlyphAtlas {
         self.bold_cache.clear();
         self.system_font_cache.clear();
         self.char_to_font_path.clear();
+        (self.cell_width, self.cell_height, self.ascent) = Self::measure(&self.font, size);
+    }
 
-        let metrics = self.font.metrics('M', size);
-        let line_metrics = self.font.horizontal_line_metrics(size);
-        match line_metrics {
-            Some(lm) => { self.cell_height = lm.new_line_size.ceil(); self.ascent = lm.ascent; }
-            None => { self.cell_height = (metrics.height as f32).ceil(); self.ascent = metrics.height as f32 * 0.8; }
-        }
-        self.cell_width = metrics.advance_width.ceil();
+    /// Cell width, cell height and ascent of `font` at `size`.
+    fn measure(font: &fontdue::Font, size: f32) -> (f32, f32, f32) {
+        let metrics = font.metrics('M', size);
+        let (height, ascent) = match font.horizontal_line_metrics(size) {
+            Some(lm) => (lm.new_line_size, lm.ascent),
+            None => (metrics.height as f32, metrics.height as f32 * 0.8),
+        };
+        (metrics.advance_width.ceil(), height.ceil(), ascent)
     }
 
     fn fallback_font(&self) -> &fontdue::Font {
@@ -294,18 +281,22 @@ impl GlyphAtlas {
                 &self.font
             };
 
-            let (metrics, bitmap) = font.rasterize(c, self.size);
-            let bitmap = Self::darkened(bitmap);
-            self.cache.insert(c, RasterizedGlyph {
-                width: metrics.width as u32,
-                height: metrics.height as u32,
-                bitmap,
-                color: false,
-                offset_x: metrics.xmin as f32,
-                offset_y: metrics.ymin as f32,
-            });
+            let glyph = Self::rasterize(font, c, self.size);
+            self.cache.insert(c, glyph);
         }
         self.cache.get(&c).unwrap()
+    }
+
+    fn rasterize(font: &fontdue::Font, c: char, size: f32) -> RasterizedGlyph {
+        let (metrics, bitmap) = font.rasterize(c, size);
+        RasterizedGlyph {
+            width: metrics.width as u32,
+            height: metrics.height as u32,
+            bitmap: Self::darkened(bitmap),
+            color: false,
+            offset_x: metrics.xmin as f32,
+            offset_y: metrics.ymin as f32,
+        }
     }
 
     fn color_glyph(&self, c: char) -> Option<RasterizedGlyph> {
@@ -339,16 +330,8 @@ impl GlyphAtlas {
                 return self.get_or_insert(c);
             };
 
-            let (metrics, bitmap) = font.rasterize(c, self.size);
-            let bitmap = Self::darkened(bitmap);
-            self.bold_cache.insert(c, RasterizedGlyph {
-                width: metrics.width as u32,
-                height: metrics.height as u32,
-                bitmap,
-                color: false,
-                offset_x: metrics.xmin as f32,
-                offset_y: metrics.ymin as f32,
-            });
+            let glyph = Self::rasterize(font, c, self.size);
+            self.bold_cache.insert(c, glyph);
         }
         self.bold_cache.get(&c).unwrap()
     }

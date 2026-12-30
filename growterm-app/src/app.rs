@@ -59,12 +59,65 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
-/// Send SGR mouse report to PTY. `suffix` is 'M' for press/motion, 'm' for release.
-fn send_sgr_mouse(tab: &mut Tab, x: f64, y: f64, y_offset: f32, cw: f32, ch: f32, button: u32, suffix: char) {
+/// Copy the selected text of the active tab, if any.
+fn copy_selection(tabs: &TabManager, sel: &Selection) {
+    if let Some(tab) = tabs.active_tab() {
+        let text = selection::extract_text_absolute(&tab.terminal.lock_recover().grid, sel);
+        copy_to_clipboard(&text);
+    }
+}
+
+/// Look for the query again in the active tab.
+fn refresh_search(search_mode: &mut SearchMode, tabs: &TabManager) {
+    if let Some(tab) = tabs.active_tab() {
+        search_mode.search(&tab.terminal.lock_recover().grid);
+    }
+}
+
+/// Add typed text to the query and search for it.
+fn type_into_search(search_mode: &mut SearchMode, text: &str, tabs: &TabManager) {
+    for c in text.chars().filter(|c| !c.is_control()) {
+        search_mode.push_char(c);
+    }
+    refresh_search(search_mode, tabs);
+}
+
+/// Send an SGR mouse report to the active tab if its program tracks the mouse
+/// at `min_mode` or above. `suffix` is 'M' for press/motion, 'm' for release.
+/// Returns whether the program took the event.
+fn report_mouse(
+    tabs: &mut TabManager,
+    min_mode: u8,
+    x: f64,
+    y: f64,
+    y_offset: f32,
+    (cw, ch): (f32, f32),
+    button: u32,
+    suffix: char,
+) -> bool {
+    let Some(tab) = tabs.active_tab_mut() else { return false };
+    if tab.mouse_mode.load(Ordering::Relaxed) < min_mode {
+        return false;
+    }
     let (row, col) = selection::pixel_to_cell(x as f32, y as f32 - y_offset, cw, ch);
     let seq = format!("\x1b[<{button};{};{}{suffix}", col as u32 + 1, row as u32 + 1);
-    let _ = tab.pty_writer.write_all(seq.as_bytes());
+    send_to_pty(tab, seq.as_bytes());
+    true
+}
+
+/// Write to the tab's shell. A shell that is gone has nothing to receive.
+fn send_to_pty(tab: &mut Tab, bytes: &[u8]) {
+    let _ = tab.pty_writer.write_all(bytes);
     let _ = tab.pty_writer.flush();
+}
+
+/// Whole lines scrolled so far. What is left of a line stays in `accum`.
+fn take_scroll_lines(accum: &mut f64, delta_y: f64, cell_h: f32) -> i32 {
+    *accum += delta_y;
+    let line_height = if cell_h > 0.0 { cell_h as f64 } else { 20.0 };
+    let lines = (*accum / line_height).trunc();
+    *accum -= lines * line_height;
+    lines as i32
 }
 
 /// Apply scrollbar drag: compute scroll offset from mouse Y position.
@@ -82,10 +135,10 @@ fn apply_scrollbar_drag(tabs: &TabManager, y: f64, screen_h: f32, tab_bar_offset
     }
 }
 
-/// The title bar just appeared or vanished, so the rows that fit changed.
-/// Without this the grid keeps its old row count and its last row is drawn
+/// The window, its bars or the font changed, so the rows and columns that fit
+/// did too. Without this the grid keeps its old row count and its last row is drawn
 /// off the bottom edge — you type and nothing shows up.
-fn refit_tabs_to_bars(
+fn refit_tabs(
     tabs: &mut TabManager,
     window: &MacWindow,
     drawer: &GpuDrawer,
@@ -96,6 +149,15 @@ fn refit_tabs_to_bars(
     let cols = (w as f32 / cw).floor().max(1.0) as u16;
     let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
     resize_all_tabs(tabs, cols, rows);
+}
+
+/// Height of the title bar lying over the content — only when it is transparent.
+fn covered_by_title_bar(window: &MacWindow, transparent: bool) -> f32 {
+    if transparent {
+        window.title_bar_height() as f32
+    } else {
+        0.0
+    }
 }
 
 /// Resize all tabs to the given grid dimensions.
@@ -126,17 +188,21 @@ fn close_tab_outcome(remaining_tabs: usize) -> CloseTabOutcome {
     }
 }
 
-/// Tab bar just disappeared — expand remaining tab by 1 row
-fn grow_into_tab_bar(tabs: &mut TabManager, drawer: &GpuDrawer, window: &MacWindow, title_bar_height: f32) {
-    let (cw, ch) = drawer.cell_size();
-    let (w, h) = window.inner_size();
-    let cols = (w as f32 / cw).floor().max(1.0) as u16;
-    let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
-    if let Some(t) = tabs.active_tab_mut() {
-        let mut st = t.terminal.lock_recover();
-        st.grid.resize(cols, rows);
-        drop(st);
-        let _ = t.pty_writer.resize(rows, cols);
+/// Open another window in this process, with `tab` in it or a fresh one.
+fn open_window(config: &crate::config::Config, tab: Option<Tab>) {
+    let size = config.window_size();
+    let config = config.clone();
+    crate::platform::spawn_window(size, None, move |window, rx| {
+        launch_window(window, rx, config, tab, None);
+    });
+}
+
+/// Bring the window with this id, if it is still open, to the front.
+fn focus_window(id: Option<crate::window_registry::WindowId>) {
+    let Some(id) = id else { return };
+    if let Some(window) = crate::window_registry::windows().get(id) {
+        window.focus();
+        last_cwd().touch(id);
     }
 }
 
@@ -324,12 +390,8 @@ pub fn run(
     let mut tabs = TabManager::new();
 
     // Spawn initial tab (no tab bar for single tab)
-    let initial_title_bar_height = if config.transparent_tab_bar {
-        window.title_bar_height() as f32
-    } else {
-        0.0
-    };
-    let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), initial_title_bar_height);
+    let mut title_bar_height = covered_by_title_bar(&window, config.transparent_tab_bar);
+    let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), title_bar_height);
     match initial_tab {
         Some(tab) => {
             // tear-off로 넘어온 탭: redraw 대상을 이 창으로 바꾸고, add 후
@@ -401,12 +463,7 @@ pub fn run(
     window.set_transparent_tab_bar_checked(transparent_tab_bar);
     window.watch_config(crate::config::config_path(), crate::config::pomodoro_reset_path());
     window.set_transparent_mode(transparent_tab_bar);
-    let title_bar_height = if transparent_tab_bar {
-        window.title_bar_height() as f32
-    } else {
-        0.0
-    };
-    let mut title_bar_height = title_bar_height;
+    title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
     // hover_url_ranges: Vec of (abs_row, start_col, end_col) for Cmd+hover URL underline (multi-row)
     let mut hover_url_ranges: Vec<(u32, u16, u16)> = Vec::new();
     let mut scrollbar_dragging = false;
@@ -446,6 +503,7 @@ pub fn run(
     }
     macro_rules! do_render {
         () => {{
+            let show_scrollbar = scrollbar_dragging || scrollbar_visible_until.is_some_and(|t| t > Instant::now());
             window.set_has_selection(!sel.is_empty());
             let search_hl = search_mode.highlight_ranges();
             let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
@@ -455,23 +513,33 @@ pub fn run(
                 None
             };
             let hover = tab_hover!();
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), scrollbar_dragging || scrollbar_visible_until.map_or(false, |t| t > Instant::now()), copy_flash, tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, copy_flash, tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
-        (scrollbar: true) => {{
-            window.set_has_selection(!sel.is_empty());
-            let search_hl = search_mode.highlight_ranges();
-            let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
-            let search_bar_info = if search_mode.active {
-                Some((search_mode.query.as_str(), search_mode.matches.len(), search_mode.current))
-            } else {
-                None
-            };
-            let hover = tab_hover!();
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), true, copy_flash, tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
-                window.request_redraw();
+    }
+
+    macro_rules! render_with_scrollbar {
+        () => {{
+            scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
+            do_render!();
+        }};
+    }
+    macro_rules! update_title {
+        () => {
+            if let Some(title) =
+                maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
+            {
+                window.set_title(&title);
             }
+        };
+    }
+    /// Move to another tab, keeping the copy mode of the one left behind.
+    macro_rules! change_tab {
+        ($change:expr) => {{
+            save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
+            $change;
+            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
         }};
     }
 
@@ -515,20 +583,26 @@ pub fn run(
         let under_title_bar = tabs.active_tab()
             .map(|t| crate::tab::slides_under_title_bar(&t.terminal.lock_recover().grid))
             .unwrap_or(false);
+        /// Where the terminal's first row starts, below the bars.
+        macro_rules! content_y {
+            () => {
+                tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar)
+            };
+        }
+        /// The absolute row and the column under the pointer.
+        macro_rules! cell_at {
+            ($x:expr, $y:expr) => {{
+                let (cw, ch) = drawer.cell_size();
+                let (row, col) = selection::mouse_pixel_to_cell($x as f32, $y as f32, cw, ch, content_y!());
+                (screen_to_abs_row(&tabs, row), col)
+            }};
+        }
         match event {
             AppEvent::TextCommit(text) => {
                 preedit.clear();
                 // 검색모드: TextCommit을 검색 쿼리에 추가
                 if search_mode.active {
-                    for c in text.chars() {
-                        if !c.is_control() {
-                            search_mode.push_char(c);
-                        }
-                    }
-                    if let Some(tab) = tabs.active_tab() {
-                        let state = tab.terminal.lock_recover();
-                        search_mode.search(&state.grid);
-                    }
+                    type_into_search(&mut search_mode, &text, &tabs);
                     do_render!();
                     continue;
                 }
@@ -544,8 +618,7 @@ pub fn run(
                 }
                 pomodoro.on_input(&tab_scrollback_lens(&tabs));
                 if let Some(tab) = tabs.active_tab_mut() {
-                    let _ = tab.pty_writer.write_all(text.as_bytes());
-                    let _ = tab.pty_writer.flush();
+                    send_to_pty(tab, text.as_bytes());
                 }
             }
             AppEvent::Preedit(text) => {
@@ -567,21 +640,15 @@ pub fn run(
                     // Cmd+Shift+N: 활성 탭을 새 창으로 분리(tear-off). 4단계에서
                     // 드래그-아웃으로도 트리거되며, 이 단축키는 detach 단축키로 유지된다.
                     if keycode == kc::ANSI_N {
-                        let cfg = config.clone();
-                        let size = config.window_size();
                         if modifiers.contains(Modifiers::SHIFT) {
                             // 마지막 탭은 분리하지 않는다(원래 창이 빈 상태가 됨).
                             if tabs.tab_count() > 1 {
                                 if let Some(tab) = tabs.close_active() {
-                                    crate::platform::spawn_window(size, None, move |window, rx| {
-                                        launch_window(window, rx, cfg, Some(tab), None);
-                                    });
+                                    open_window(&config, Some(tab));
                                 }
                             }
                         } else {
-                            crate::platform::spawn_window(size, None, move |window, rx| {
-                                launch_window(window, rx, cfg, None, None);
-                            });
+                            open_window(&config, None);
                         }
                         continue;
                     }
@@ -614,7 +681,7 @@ pub fn run(
                         restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
                         // 창 크기가 그대로면 Resize가 오지 않으므로 직접 늘린다.
                         if !tabs.show_tab_bar() {
-                            grow_into_tab_bar(&mut tabs, &drawer, &window, title_bar_height);
+                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                         }
                         do_render!();
                         continue;
@@ -643,10 +710,7 @@ pub fn run(
                         let had_no_tab_bar = !tabs.show_tab_bar();
                         // After adding a tab, tab bar will show — compute rows with tab bar
                         let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), title_bar_height);
-                        let active_cwd = tabs
-                            .active_tab()
-                            .and_then(|t| t.pty_writer.child_pid())
-                            .and_then(growterm_pty::child_cwd);
+                        let active_cwd = active_cwd(&tabs);
                         match Tab::spawn_with_cwd(term_rows, cols, window.clone(), active_cwd.as_deref()) {
                             Ok(mut tab) => {
                                 tab.response_timer.set_enabled(response_timer_enabled);
@@ -660,12 +724,7 @@ pub fn run(
                                 window.discard_marked_text();
                                 // Tab bar just appeared — shrink existing tabs by 1 row
                                 if had_no_tab_bar && tabs.show_tab_bar() {
-                                    for t in tabs.tabs_mut() {
-                                        let mut st = t.terminal.lock_recover();
-                                        st.grid.resize(cols, term_rows);
-                                        drop(st);
-                                        let _ = t.pty_writer.resize(term_rows, cols);
-                                    }
+                                    resize_all_tabs(&mut tabs, cols, term_rows);
                                 }
                             }
                             Err(e) => eprintln!("Failed to spawn tab: {e}"),
@@ -685,7 +744,7 @@ pub fn run(
                         }
                         restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
                         if had_tab_bar && !tabs.show_tab_bar() {
-                            grow_into_tab_bar(&mut tabs, &drawer, &window, title_bar_height);
+                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                         }
                         do_render!();
                         continue;
@@ -699,10 +758,7 @@ pub fn run(
                         } else {
                             windows.next_after(window_id)
                         };
-                        if let Some((id, target)) = target.and_then(|id| Some((id, windows.get(id)?))) {
-                            target.focus();
-                            last_cwd().touch(id);
-                        }
+                        focus_window(target);
                         continue;
                     }
 
@@ -710,16 +766,12 @@ pub fn run(
                     if modifiers.contains(Modifiers::SHIFT) {
                         // Cmd+Shift+R: reload config — 메뉴(reloadConfig:)로 처리됨
                         if keycode == kc::ANSI_LEFT_BRACKET {
-                            save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
-                            tabs.prev_tab();
-                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                            change_tab!(tabs.prev_tab());
                             do_render!();
                             continue;
                         }
                         if keycode == kc::ANSI_RIGHT_BRACKET {
-                            save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
-                            tabs.next_tab();
-                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                            change_tab!(tabs.next_tab());
                             do_render!();
                             continue;
                         }
@@ -739,19 +791,13 @@ pub fn run(
                         _ => None,
                     };
                     if let Some(idx) = number.filter(|_| modifiers.contains(Modifiers::ALT)) {
-                        let windows = crate::window_registry::windows();
-                        let target = windows.ids().get(idx).copied();
-                        if let Some((id, target)) = target.and_then(|id| Some((id, windows.get(id)?))) {
-                            target.focus();
-                            last_cwd().touch(id);
-                        }
+                        let target = crate::window_registry::windows().ids().get(idx).copied();
+                        focus_window(target);
                         continue;
                     }
                     if let Some(idx) = number {
                         if idx < tabs.tab_count() {
-                            save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
-                            tabs.switch_to(idx);
-                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                            change_tab!(tabs.switch_to(idx));
                             do_render!();
                         }
                         continue;
@@ -768,8 +814,7 @@ pub fn run(
                                 state.grid.scroll_down_view(row_count);
                             }
                         }
-                        scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                        do_render!(scrollbar: true);
+                        render_with_scrollbar!();
                         continue;
                     }
 
@@ -784,8 +829,7 @@ pub fn run(
                                 state.grid.reset_scroll();
                             }
                         }
-                        scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                        do_render!(scrollbar: true);
+                        render_with_scrollbar!();
                         continue;
                     }
 
@@ -812,16 +856,8 @@ pub fn run(
                     if keycode == kc::ANSI_C && modifiers.contains(Modifiers::SHIFT) {
                         if copy_mode.active {
                             exit_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
-                        } else if let Some(tab) = tabs.active_tab() {
-                            let state = tab.terminal.lock_recover();
-                            let sb_len = state.grid.scrollback_len() as u32;
-                            let (cursor_row, _cursor_col) = state.grid.cursor_pos();
-                            let abs_cursor_row = sb_len + cursor_row as u32;
-                            let cols = state.grid.cells().first().map_or(80, |r| r.len()) as u16;
-                            drop(state);
-                            copy_mode.enter(abs_cursor_row, cols, &mut sel);
-                            window.set_copy_mode(true);
-                            window.discard_marked_text();
+                        } else {
+                            enter_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
                         }
                         do_render!();
                         continue;
@@ -829,14 +865,7 @@ pub fn run(
 
                     // Cmd+C copy
                     if keycode == kc::ANSI_C {
-                        if !sel.is_empty() {
-                            if let Some(tab) = tabs.active_tab() {
-                                let state = tab.terminal.lock_recover();
-                                let text = selection::extract_text_absolute(&state.grid, &sel);
-                                drop(state);
-                                copy_to_clipboard(&text);
-                            }
-                        }
+                        copy_selection(&tabs, &sel);
                         continue;
                     }
 
@@ -881,11 +910,7 @@ pub fn run(
                     if let Some(delta) = zoom_delta {
                         font_size = zoom::apply_zoom(font_size, delta);
                         drawer.set_font_size(font_size);
-                        let (cw, ch) = drawer.cell_size();
-                        let (w, h) = window.inner_size();
-                        let cols = (w as f32 / cw).floor().max(1.0) as u16;
-                        let term_rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
-                        resize_all_tabs(&mut tabs, cols, term_rows);
+                        refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                         // Persist the new size so the next launch keeps it
                         config.font_size = font_size;
                         config.save();
@@ -928,23 +953,12 @@ pub fn run(
                         }
                         kc::DELETE => {
                             search_mode.pop_char();
-                            if let Some(tab) = tabs.active_tab() {
-                                let state = tab.terminal.lock_recover();
-                                search_mode.search(&state.grid);
-                            }
+                            refresh_search(&mut search_mode, &tabs);
                         }
                         _ => {
                             // 일반 문자 입력
                             if let Some(chars) = characters.as_deref() {
-                                for c in chars.chars() {
-                                    if !c.is_control() {
-                                        search_mode.push_char(c);
-                                    }
-                                }
-                                if let Some(tab) = tabs.active_tab() {
-                                    let state = tab.terminal.lock_recover();
-                                    search_mode.search(&state.grid);
-                                }
+                                type_into_search(&mut search_mode, chars, &tabs);
                             }
                         }
                     }
@@ -976,8 +990,7 @@ pub fn run(
                     if should_handle_copy_mode_action(event_type) {
                         if let Some(action) = copy_mode_action_map.get(&keycode) {
                         if !should_handle_copy_mode_action_for_event(*action, event_type) {
-                            scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                            do_render!(scrollbar: true);
+                            render_with_scrollbar!();
                             continue;
                         }
                         match action {
@@ -998,14 +1011,7 @@ pub fn run(
                             }
                             CopyModeAction::Yank => {
                                 // y: 선택 텍스트 클립보드에 복사 후 모드 종료
-                                if !sel.is_empty() {
-                                    if let Some(tab) = tabs.active_tab() {
-                                        let state = tab.terminal.lock_recover();
-                                        let text = selection::extract_text_absolute(&state.grid, &sel);
-                                        drop(state);
-                                        copy_to_clipboard(&text);
-                                    }
-                                }
+                                copy_selection(&tabs, &sel);
                                 exit_copy_mode(&mut copy_mode, &mut sel, &window, &tabs);
                             }
                             CopyModeAction::OpenUrl => {
@@ -1051,8 +1057,7 @@ pub fn run(
                     }
                     }
 
-                    scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                    do_render!(scrollbar: true);
+                    render_with_scrollbar!();
                     continue;
                 }
 
@@ -1079,17 +1084,13 @@ pub fn run(
                         if let Some(tab) = tabs.active_tab_mut() {
                             tab.response_timer.on_enter();
                         }
-                    } else {
                     }
                     if let Some(tab) = tabs.active_tab_mut() {
-                        let _ = tab.pty_writer.write_all(&bytes);
-                        let _ = tab.pty_writer.flush();
+                        send_to_pty(tab, &bytes);
                     }
                 }
             }
             AppEvent::MouseDown(x, y, modifiers) => {
-                let (cw, ch) = drawer.cell_size();
-
                 // 닫기 버튼. 화면에 보이던 버튼만 눌린다.
                 let shown = tab_hover!();
                 mouse_pos = (x as f32, y as f32);
@@ -1113,15 +1114,9 @@ pub fn run(
                 }
 
                 // Mouse tracking: send SGR report to PTY
-                {
-                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
-                    if let Some(tab) = tabs.active_tab_mut() {
-                        let mode = tab.mouse_mode.load(Ordering::Relaxed);
-                        if mode > 0 {
-                            send_sgr_mouse(tab, x, y, y_offset, cw, ch, 0, 'M');
-                            continue;
-                        }
-                    }
+                let y_offset = content_y!();
+                if report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'M') {
+                    continue;
                 }
 
                 // Scrollbar area click: start dragging
@@ -1133,17 +1128,13 @@ pub fn run(
                     });
                     if has_scrollback_content {
                         scrollbar_dragging = true;
-                        scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                        let tab_bar_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
-                        apply_scrollbar_drag(&tabs, y, screen_h, tab_bar_offset);
-                        do_render!(scrollbar: true);
+                        apply_scrollbar_drag(&tabs, y, screen_h, content_y!());
+                        render_with_scrollbar!();
                         continue;
                     }
                 }
 
-                let (screen_row, col) =
-                    selection::mouse_pixel_to_cell(x as f32, y as f32, cw, ch, tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar));
-                let abs_row = screen_to_abs_row(&tabs, screen_row);
+                let (abs_row, col) = cell_at!(x, y);
 
                 // Cmd+Click: open URL under cursor
                 if modifiers.contains(Modifiers::SUPER) {
@@ -1186,30 +1177,16 @@ pub fn run(
                     continue;
                 }
                 // Mouse tracking: send SGR drag report to PTY
-                {
-                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
-                    if let Some(tab) = tabs.active_tab_mut() {
-                        let mode = tab.mouse_mode.load(Ordering::Relaxed);
-                        if mode >= 2 {
-                            let (cw, ch) = drawer.cell_size();
-                            send_sgr_mouse(tab, x, y, y_offset, cw, ch, 32, 'M');
-                            continue;
-                        }
-                    }
+                let y_offset = content_y!();
+                if report_mouse(&mut tabs, 2, x, y, y_offset, drawer.cell_size(), 32, 'M') {
+                    continue;
                 }
                 if scrollbar_dragging {
                     let screen_h = window.inner_size().1 as f32;
-                    let tab_bar_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
-                    apply_scrollbar_drag(&tabs, y, screen_h, tab_bar_offset);
-                    scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                    do_render!(scrollbar: true);
+                    apply_scrollbar_drag(&tabs, y, screen_h, content_y!());
+                    render_with_scrollbar!();
                 } else if sel.active {
-                    let (cw, ch) = drawer.cell_size();
-                    let (screen_row, col) = selection::mouse_pixel_to_cell(
-                        x as f32, y as f32, cw, ch,
-                        tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar),
-                    );
-                    let abs_row = screen_to_abs_row(&tabs, screen_row);
+                    let (abs_row, col) = cell_at!(x, y);
                     sel.update(abs_row, col);
                     window.request_redraw();
                 }
@@ -1229,7 +1206,7 @@ pub fn run(
                         }
                         // 닫기 버튼은 탭 바가 있을 때만 있으므로 탭이 하나는 남는다.
                         if !tabs.show_tab_bar() {
-                            grow_into_tab_bar(&mut tabs, &drawer, &window, title_bar_height);
+                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                         }
                     }
                     do_render!();
@@ -1243,11 +1220,7 @@ pub fn run(
                         && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height));
                     if !in_tab_bar && tabs.tab_count() > 1 {
                         if let Some(tab) = tabs.close_tab(drag_idx) {
-                            let cfg = config.clone();
-                            let size = config.window_size();
-                            crate::platform::spawn_window(size, None, move |window, rx| {
-                                launch_window(window, rx, cfg, Some(tab), None);
-                            });
+                            open_window(&config, Some(tab));
                             // 분리 후 남은 활성 탭 상태를 이 창에 맞게 복원.
                             restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
                         }
@@ -1258,9 +1231,7 @@ pub fn run(
                     let tab_w = screen_w / tabs.tab_count().max(1) as f32;
                     if drag_distance < tab_w * 0.3 {
                         // Small movement = click: switch to tab
-                        save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
-                        tabs.switch_to(drag_idx);
-                        restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+                        change_tab!(tabs.switch_to(drag_idx));
                     }
                     window.request_redraw();
                     continue;
@@ -1269,27 +1240,18 @@ pub fn run(
                     scrollbar_dragging = false;
                     continue;
                 }
-                let (cw, ch) = drawer.cell_size();
                 if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height)) {
                     continue;
                 }
 
                 // Mouse tracking: send SGR release report to PTY
-                {
-                    let y_offset = tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar);
-                    if let Some(tab) = tabs.active_tab_mut() {
-                        let mode = tab.mouse_mode.load(Ordering::Relaxed);
-                        if mode > 0 {
-                            send_sgr_mouse(tab, x, y, y_offset, cw, ch, 0, 'm');
-                            continue;
-                        }
-                    }
+                let y_offset = content_y!();
+                if report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'm') {
+                    continue;
                 }
 
                 if sel.active {
-                    let (screen_row, col) =
-                        selection::mouse_pixel_to_cell(x as f32, y as f32, cw, ch, tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar));
-                    let abs_row = screen_to_abs_row(&tabs, screen_row);
+                    let (abs_row, col) = cell_at!(x, y);
                     sel.update(abs_row, col);
                     sel.finish();
                     window.request_redraw();
@@ -1304,13 +1266,8 @@ pub fn run(
                 // 음수 좌표는 포인터가 창 밖으로 나갔다는 뜻이다.
                 let inside = x >= 0.0 && y >= 0.0;
                 let new_ranges: Vec<(u32, u16, u16)> = if inside && modifiers.contains(Modifiers::SUPER) {
-                    let (cw, ch) = drawer.cell_size();
-                    let (screen_row, col) = selection::mouse_pixel_to_cell(
-                        x as f32, y as f32, cw, ch,
-                        tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar),
-                    );
+                    let (abs_row, col) = cell_at!(x, y);
                     if let Some(tab) = tabs.active_tab() {
-                        let abs_row = screen_to_abs_row(&tabs, screen_row);
                         let state = tab.terminal.lock_recover();
                         let ranges = selection::find_url_hover_ranges(&state.grid, abs_row, col as usize);
                         drop(state);
@@ -1328,46 +1285,28 @@ pub fn run(
                 }
             }
             AppEvent::ScrollWheel(delta_y) => {
+                let lines = take_scroll_lines(&mut scroll_accum, delta_y, drawer.cell_size().1);
+                if lines == 0 {
+                    continue;
+                }
+                let count = lines.unsigned_abs() as usize;
                 // Mouse tracking: send SGR scroll report to PTY
                 if let Some(tab) = tabs.active_tab_mut() {
-                    let mode = tab.mouse_mode.load(Ordering::Relaxed);
-                    if mode > 0 {
-                        scroll_accum += delta_y;
-                        let (_, ch) = drawer.cell_size();
-                        let line_height = if ch > 0.0 { ch as f64 } else { 20.0 };
-                        let lines = (scroll_accum / line_height).trunc() as i32;
-                        if lines != 0 {
-                            scroll_accum -= lines as f64 * line_height;
-                            // btn 64=scroll up, 65=scroll down
-                            let btn = if lines > 0 { 64 } else { 65 };
-                            let count = lines.unsigned_abs() as usize;
-                            // Use col=1, row=1 as default position for scroll events
-                            for _ in 0..count {
-                                let seq = format!("\x1b[<{btn};1;1M");
-                                let _ = tab.pty_writer.write_all(seq.as_bytes());
-                            }
-                            let _ = tab.pty_writer.flush();
-                        }
+                    if tab.mouse_mode.load(Ordering::Relaxed) > 0 {
+                        // btn 64=scroll up, 65=scroll down
+                        let btn = if lines > 0 { 64 } else { 65 };
+                        // Use col=1, row=1 as default position for scroll events
+                        send_to_pty(tab, format!("\x1b[<{btn};1;1M").repeat(count).as_bytes());
                         continue;
                     }
-                }
-                scroll_accum += delta_y;
-                let (_, ch) = drawer.cell_size();
-                let line_height = if ch > 0.0 { ch as f64 } else { 20.0 };
-                let lines = (scroll_accum / line_height).trunc() as i32;
-                if lines != 0 {
-                    scroll_accum -= lines as f64 * line_height;
-                    if let Some(tab) = tabs.active_tab() {
-                        let mut state = tab.terminal.lock_recover();
-                        if lines > 0 {
-                            state.grid.scroll_up_view(lines as usize);
-                        } else {
-                            state.grid.scroll_down_view((-lines) as usize);
-                        }
+                    let mut state = tab.terminal.lock_recover();
+                    if lines > 0 {
+                        state.grid.scroll_up_view(count);
+                    } else {
+                        state.grid.scroll_down_view(count);
                     }
-                    scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
-                    do_render!(scrollbar: true);
                 }
+                render_with_scrollbar!();
             }
             AppEvent::Resize(mut w, mut h) => {
                 loop {
@@ -1459,11 +1398,7 @@ pub fn run(
                     last_ime_cursor_rect = next_ime_cursor_rect;
                 }
                 // Update window title with pomodoro + global avg
-                if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
-                {
-                    window.set_title(&title);
-                }
+                update_title!();
                 let dump_before = grid_dump_path.as_ref().and_then(|_| {
                     dump_active_tab(&tabs, &preedit, drawer.tab_bar_height(), title_bar_height)
                 });
@@ -1495,8 +1430,7 @@ pub fn run(
                                 }
                                 if let Some(ref input) = test_input {
                                     if !test_input_sent {
-                                        let _ = tab.pty_writer.write_all(input.as_bytes());
-                                        let _ = tab.pty_writer.flush();
+                                        send_to_pty(tab, input.as_bytes());
                                         test_input_sent = true;
                                         continue;
                                     }
@@ -1526,8 +1460,7 @@ pub fn run(
                         .map(|p| shell_escape(p))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let _ = tab.pty_writer.write_all(text.as_bytes());
-                    let _ = tab.pty_writer.flush();
+                    send_to_pty(tab, text.as_bytes());
                 }
             }
             AppEvent::TogglePomodoro => {
@@ -1543,19 +1476,11 @@ pub fn run(
                     window.set_coaching_checked(false);
                 }
                 config.save();
-                if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
-                {
-                    window.set_title(&title);
-                }
+                update_title!();
             }
             AppEvent::ResetPomodoro => {
                 pomodoro.reset(&tab_scrollback_lens(&tabs));
-                if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
-                {
-                    window.set_title(&title);
-                }
+                update_title!();
             }
             AppEvent::ToggleResponseTimer => {
                 response_timer_enabled = !response_timer_enabled;
@@ -1565,11 +1490,7 @@ pub fn run(
                 config.response_timer = response_timer_enabled;
                 config.save();
                 window.set_response_timer_checked(response_timer_enabled);
-                if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
-                {
-                    window.set_title(&title);
-                }
+                update_title!();
             }
             AppEvent::ToggleCoaching => {
                 coaching_enabled = !coaching_enabled;
@@ -1577,11 +1498,7 @@ pub fn run(
                 pomodoro.set_coaching(coaching_enabled);
                 config.save();
                 window.set_coaching_checked(coaching_enabled);
-                if let Some(title) =
-                    maybe_remember_title_update(&mut last_title, build_title(&pomodoro, &tabs, window_id))
-                {
-                    window.set_title(&title);
-                }
+                update_title!();
             }
             AppEvent::ToggleTransparentTabBar => {
                 transparent_tab_bar = !transparent_tab_bar;
@@ -1589,12 +1506,8 @@ pub fn run(
                 config.save();
                 window.set_transparent_tab_bar_checked(transparent_tab_bar);
                 window.set_transparent_mode(transparent_tab_bar);
-                title_bar_height = if transparent_tab_bar {
-                    window.title_bar_height() as f32
-                } else {
-                    0.0
-                };
-                refit_tabs_to_bars(&mut tabs, &window, &drawer, title_bar_height);
+                title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
+                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
             }
             AppEvent::FocusChanged(focused) => {
                 window_focused = focused;
@@ -1627,11 +1540,7 @@ pub fn run(
                 }
                 // 끌던 탭의 순번이 달라졌을 수 있다.
                 tab_dragging = None;
-                let (cw, ch) = drawer.cell_size();
-                let (w, h) = window.inner_size();
-                let cols = (w as f32 / cw).floor().max(1.0) as u16;
-                let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
-                resize_all_tabs(&mut tabs, cols, rows);
+                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                 do_render!();
             }
             AppEvent::ReloadConfig => {
@@ -1641,11 +1550,7 @@ pub fn run(
                     font_size = new_config.font_size;
                     let font_path = resolve_font_path(&new_config.font_family);
                     drawer.set_font(font_path.as_deref(), font_size);
-                    let (cw, ch) = drawer.cell_size();
-                    let (w, h) = window.inner_size();
-                    let cols = (w as f32 / cw).floor().max(1.0) as u16;
-                    let term_rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
-                    resize_all_tabs(&mut tabs, cols, term_rows);
+                    refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                 }
                 // Apply pomodoro time changes
                 if new_config.pomodoro_work_seconds != config.pomodoro_work_seconds
@@ -1682,12 +1587,8 @@ pub fn run(
                     transparent_tab_bar = new_config.transparent_tab_bar;
                     window.set_transparent_tab_bar_checked(transparent_tab_bar);
                     window.set_transparent_mode(transparent_tab_bar);
-                    title_bar_height = if transparent_tab_bar {
-                        window.title_bar_height() as f32
-                    } else {
-                        0.0
-                    };
-                    refit_tabs_to_bars(&mut tabs, &window, &drawer, title_bar_height);
+                    title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
+                    refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                 }
                 header_opacity = new_config.header_opacity;
                 copy_mode_action_map = new_config.copy_mode_keys.build_action_map();
@@ -1707,16 +1608,19 @@ pub fn run(
 }
 
 
+/// 활성 탭 셸의 현재 경로.
+fn active_cwd(tabs: &TabManager) -> Option<std::path::PathBuf> {
+    tabs.active_tab()
+        .and_then(|t| t.pty_writer.child_pid())
+        .and_then(growterm_pty::child_cwd)
+}
+
 /// 활성 탭 셸의 현재 경로를 다음 실행의 시작 경로로 남긴다.
 fn record_cwd(tabs: &TabManager, window_id: crate::window_registry::WindowId) {
     if !last_cwd().is_active(window_id) {
         return;
     }
-    let cwd = tabs
-        .active_tab()
-        .and_then(|t| t.pty_writer.child_pid())
-        .and_then(growterm_pty::child_cwd);
-    if let Some(cwd) = cwd {
+    if let Some(cwd) = active_cwd(tabs) {
         last_cwd().record(window_id, &cwd);
     }
 }
@@ -2076,6 +1980,21 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
 mod tests {
     use super::*;
     use growterm_types::TerminalCommand;
+
+    #[test]
+    fn small_scrolls_add_up_to_a_line() {
+        let mut accum = 0.0;
+        assert_eq!(take_scroll_lines(&mut accum, 12.0, 20.0), 0);
+        assert_eq!(take_scroll_lines(&mut accum, 12.0, 20.0), 1);
+        assert_eq!(accum, 4.0);
+    }
+
+    #[test]
+    fn scrolling_down_counts_lines_below_zero() {
+        let mut accum = 0.0;
+        assert_eq!(take_scroll_lines(&mut accum, -50.0, 20.0), -2);
+        assert_eq!(accum, -10.0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

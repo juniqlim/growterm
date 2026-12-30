@@ -1,4 +1,4 @@
-use crate::event::AppEvent;
+use crate::AppEvent;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime};

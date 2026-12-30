@@ -60,22 +60,11 @@ impl SearchMode {
             return;
         }
 
-        let scrollback = grid.scrollback();
-        let screen = grid.cells();
-        let sb_len = scrollback.len() as u32;
-        let total_rows = sb_len + screen.len() as u32;
-
         let query_lower = self.query.to_lowercase();
 
-        for abs_row in 0..total_rows {
-            let line = if abs_row < sb_len {
-                &scrollback[abs_row as usize]
-            } else {
-                let screen_row = (abs_row - sb_len) as usize;
-                &screen[screen_row]
-            };
+        for (abs_row, line) in (0..).zip(grid.scrollback().iter().chain(grid.cells())) {
 
-            let text = row_text(line);
+            let text = selection::collect_line_text(line);
             let text_lower = text.to_lowercase();
 
             // Find all occurrences in this row
@@ -133,27 +122,6 @@ impl SearchMode {
             .map(|m| (m.abs_row, m.col_start, m.col_end))
             .collect()
     }
-}
-
-/// Extract text from a row of cells (for searching).
-fn row_text(cells: &[growterm_types::Cell]) -> String {
-    use growterm_types::CellFlags;
-    let mut text = String::new();
-    let mut col = 0;
-    while col < cells.len() {
-        let cell = &cells[col];
-        if cell.flags.contains(CellFlags::WIDE_CHAR) {
-            text.push(cell.character);
-            col += 2;
-        } else if cell.character == '\0' {
-            text.push(' ');
-            col += 1;
-        } else {
-            text.push(cell.character);
-            col += 1;
-        }
-    }
-    text
 }
 
 #[cfg(test)]
