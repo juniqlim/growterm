@@ -7,7 +7,7 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags,
-    NSTextInputClient, NSView,
+    NSTextInputClient, NSView, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSCopying, NSPoint, NSRange,
@@ -280,6 +280,17 @@ define_class! {
 
     unsafe impl NSObjectProtocol for TerminalView {}
 
+    // --- NSWindowDelegate ---
+
+    unsafe impl NSWindowDelegate for TerminalView {
+        /// 닫기 버튼. 앱이 탭을 정리한 뒤 `MacWindow::close`로 닫는다.
+        /// 들어줄 앱 스레드가 없으면 바로 닫는다.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _window: &NSWindow) -> bool {
+            !self.send_event(AppEvent::CloseRequested)
+        }
+    }
+
     // --- NSDraggingDestination ---
 
     unsafe impl NSDraggingDestination for TerminalView {
@@ -504,10 +515,9 @@ impl TerminalView {
         self.ivars().ime_cursor_rect.replace(rect);
     }
 
-    pub(crate) fn send_event(&self, event: AppEvent) {
-        if let Some(ref sender) = *self.ivars().sender.borrow() {
-            let _ = sender.send(event);
-        }
+    /// 앱이 이벤트를 받을 수 있으면 true.
+    pub(crate) fn send_event(&self, event: AppEvent) -> bool {
+        self.ivars().sender.borrow().as_ref().is_some_and(|sender| sender.send(event).is_ok())
     }
 
     fn dispatch_key_event(&self, event: &NSEvent, event_type: KeyEventType) {

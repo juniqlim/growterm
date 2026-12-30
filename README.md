@@ -19,7 +19,7 @@ A terminal app that grows — GPU-accelerated terminal emulator written in Rust 
 - **VT Parsing** — SGR attributes (bold, dim, italic, underline, strikethrough, inverse), 256/RGB color, cursor movement, screen clearing
 - **TUI App Support** — Alternate screen, scroll regions, mouse tracking (SGR), bracketed paste, synchronized output, cursor visibility (DECTCEM)
 - **Scrollback** — 10,000 line history, Cmd+PageUp/PageDown, draggable auto-hiding scrollbar
-- **Session restore** — reopening the app brings back every tab with its directory and past output (programs are not resumed). Output is kept in `~/.config/growterm/session.toml`, readable only by you; `restore_history = false` turns that off
+- **Session restore** — reopening the app brings back the windows and tabs that were open, each tab with its directory and past output (programs are not resumed). Output is kept in `~/.config/growterm/session.toml`, readable only by you; `restore_history = false` turns that off
 - **Copy Mode** — Vim-style copy mode (Cmd+Shift+C) with hjkl navigation
 - **Mouse Selection & Clipboard** — Drag selection with wide character awareness, Cmd+C/V, Cmd+A to copy input line
 - **URL Highlight** — Cmd+hover to underline and detect URLs

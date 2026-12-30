@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
+use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{NSBackingStoreType, NSColor, NSEventModifierFlags, NSWindow, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -73,6 +73,7 @@ impl MacWindow {
         ns_window.setTabbingMode(objc2_app_kit::NSWindowTabbingMode::Disallowed);
         ns_window.setContentView(Some(&view));
         ns_window.makeFirstResponder(Some(&view));
+        ns_window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
 
         let title_str = NSString::from_str(title);
         ns_window.setTitle(&title_str);
@@ -277,7 +278,9 @@ impl MacWindow {
     /// 이 창의 앱 스레드에 이벤트를 보낸다.
     pub fn send(&self, event: AppEvent) {
         let view = self.view.clone();
-        dispatch_async_main(move || view.send_event(event));
+        dispatch_async_main(move || {
+            view.send_event(event);
+        });
     }
 
     /// 앱이 뜰 때의 첫 창에만 쓴다. 이미 앱이 앞에 있을 때 만든 창에 쓰면 한글이

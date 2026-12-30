@@ -91,6 +91,7 @@ fn parse_event(line: &str) -> Option<AppEvent> {
         ("up", 2) => Some(AppEvent::MouseUp(number(0)?, number(1)?)),
         ("scroll", 1) => Some(AppEvent::ScrollWheel(number(0)?)),
         ("resize", 2) => Some(AppEvent::Resize(args[0].parse().ok()?, args[1].parse().ok()?)),
+        ("close", 0) => Some(AppEvent::CloseRequested),
         ("key", 1..) => Some(AppEvent::KeyInput {
             keycode: args[0].parse().ok()?,
             characters: None,
@@ -121,6 +122,7 @@ mod tests {
 
     #[test]
     fn a_window_size_and_a_key_with_modifiers_are_understood() {
+        assert_eq!(parsed("close"), format!("{:?}", Some(AppEvent::CloseRequested)));
         assert_eq!(parsed("resize 800 600"), format!("{:?}", Some(AppEvent::Resize(800, 600))));
         let key = AppEvent::KeyInput {
             keycode: 17,

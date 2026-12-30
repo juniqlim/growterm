@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use growterm_gpu_draw::GpuDrawer;
-use crate::session::{session, SavedSession, SavedTab};
+use crate::session::{session, SavedSession, SavedTab, SavedWindow};
 use crate::lock::LockRecover;
 use crate::platform::{AppEvent, MacWindow, Modifiers};
 
@@ -197,12 +197,32 @@ pub enum Opening {
     /// 다른 창에서 떼어낸 탭
     Moved(Tab),
     /// 지난번에 저장한 탭들. 없으면 새 탭 하나로 시작한다.
-    Restored(SavedSession),
+    Restored(SavedWindow),
 }
 
 impl Opening {
     fn fresh() -> Self {
-        Self::Restored(SavedSession::default())
+        Self::Restored(SavedWindow::default())
+    }
+}
+
+/// 지난번에 저장한 창들을 연다. 첫 창은 이미 떠 있는 `window`를 쓴다.
+pub fn open_saved(
+    window: Arc<MacWindow>,
+    rx: mpsc::Receiver<AppEvent>,
+    config: crate::config::Config,
+    saved: SavedSession,
+) {
+    let active = saved.active;
+    let mut windows = saved.windows.into_iter();
+    launch_window(window, rx, config.clone(), Opening::Restored(windows.next().unwrap_or_default()));
+    for saved in windows {
+        let config = config.clone();
+        crate::platform::spawn_window(config.window_size(), None, move |window, rx| {
+            launch_window(window, rx, config, Opening::Restored(saved));
+            // 나중에 뜬 창이 앞을 가리므로 뜰 때마다 쓰던 창을 앞으로 가져온다.
+            focus_window(crate::window_registry::windows().ids().get(active).copied());
+        });
     }
 }
 
@@ -556,6 +576,9 @@ pub fn run(
             let index = $index;
             let had_tab_bar = tabs.show_tab_bar();
             let closing_active = index == tabs.active_index();
+            if tabs.tab_count() == 1 {
+                session().last_tab_closed(window_id);
+            }
             tabs.close_tab(index);
             if closing_active {
                 restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
@@ -759,10 +782,6 @@ pub fn run(
                             do_render!();
                         }
                         Action::CloseTab => {
-                            if tabs.tab_count() == 1 {
-                                // 셸이 살아 있어야 폴더를 읽는다.
-                                session().save();
-                            }
                             close_tab!(tabs.active_index());
                             if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
                                 window.close();

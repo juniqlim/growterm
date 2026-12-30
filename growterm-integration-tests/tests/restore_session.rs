@@ -44,6 +44,14 @@ impl<'a> App<'a> {
         wait_until(what, || std::fs::read_to_string(self.dir.join("state")).is_ok_and(|s| ready(&s)));
     }
 
+    /// 창마다 탭이 하나일 때는 창의 개수이기도 하다.
+    fn wait_for_shells(&self, count: usize) {
+        wait_until(&format!("{count} shells"), || {
+            let out = Command::new("pgrep").args(["-P", &self.child.id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().count() == count
+        });
+    }
+
     fn wait_for_exit(&mut self) {
         wait_until("the app ends", || self.child.try_wait().unwrap().is_some());
     }
@@ -105,6 +113,85 @@ fn quitting_and_starting_again_brings_back_every_tab() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn windows_come_back_as_windows_except_the_closed_one() {
+    let bin = build_binary();
+    let dir = std::env::temp_dir().join(format!("growterm_session_windows_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        // 입력은 새 창에도 들어가므로 먼저 받은 창만 출력하게 한다.
+        let mut app = App::start(&bin, &dir, "mkdir ~/taken 2>/dev/null && echo first-$((40+2))\n");
+        app.wait_for_state("the first window's output", |s| s.contains("first-42"));
+        app.press("key 45 cmd");
+        app.wait_for_shells(2);
+        app.quit();
+    }
+
+    {
+        let mut app = App::start(&bin, &dir, "");
+        app.wait_for_shells(2);
+        app.wait_for_state("one tab in the first window", |s| tab_count(s) == 1 && s.contains("first-42"));
+        app.press("close");
+        app.wait_for_shells(1);
+        app.quit();
+    }
+
+    {
+        let app = App::start(&bin, &dir, "");
+        app.wait_for_state("the window left open", |s| tab_count(s) == 1);
+        std::thread::sleep(Duration::from_secs(1));
+        app.wait_for_shells(1);
+        app.wait_for_state("no output of the closed window", |s| !s.contains("first-42"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 닫은 탭의 내용은 없어지지만, 다음 실행은 그 폴더에서 시작한다.
+fn closing_the_last_tab_keeps_only_its_folder(name: &str, input_end: &str, key: Option<&str>) {
+    let bin = build_binary();
+    let dir = std::env::temp_dir().join(format!("growterm_session_{name}_{}", std::process::id()));
+    let work = dir.join("work dir");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+
+    {
+        let input = format!("cd '{}'; echo first-$((40+2)){input_end}\n", work.display());
+        let mut app = App::start(&bin, &dir, &input);
+        app.wait_for_state("the output", |s| s.contains("first-42"));
+        if let Some(key) = key {
+            app.press(key);
+        }
+        app.wait_for_exit();
+    }
+    let saved = std::fs::read_to_string(dir.join("session.toml")).unwrap();
+    assert!(!saved.contains("first-42"), "{saved}");
+
+    {
+        let _app = App::start(&bin, &dir, "pwd -P > started_here\n");
+        wait_until("the new shell starts there", || work.join("started_here").exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn a_tab_closed_with_the_shortcut_keeps_only_its_folder() {
+    closing_the_last_tab_keeps_only_its_folder("cmd_w", "", Some("key 13 cmd"));
+}
+
+#[test]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn a_tab_whose_shell_ended_keeps_only_its_folder() {
+    // 폴더는 2초마다 확인하므로 그동안 셸이 살아 있어야 한다.
+    closing_the_last_tab_keeps_only_its_folder("exit", "; sleep 3; exit", None);
 }
 
 #[test]

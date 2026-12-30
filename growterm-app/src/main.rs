@@ -108,8 +108,8 @@ fn main() {
     session.start_saving();
 
     crate::platform::run(window_size, window_position, move |window, rx| {
-        // launch_window는 메인 스레드(setup 콜백) 컨텍스트에서 호출되어야 한다
+        // open_saved는 메인 스레드(setup 콜백) 컨텍스트에서 호출되어야 한다
         // (GpuDrawer 생성이 UI 스레드를 요구).
-        app::launch_window(window, rx, config, app::Opening::Restored(saved));
+        app::open_saved(window, rx, config, saved);
     });
 }

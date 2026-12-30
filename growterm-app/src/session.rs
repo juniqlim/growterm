@@ -38,6 +38,13 @@ pub fn session() -> &'static Session {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedSession {
+    /// 마지막으로 쓰던 창
+    pub active: usize,
+    pub windows: Vec<SavedWindow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindow {
     pub active: usize,
     pub tabs: Vec<SavedTab>,
 }
@@ -55,6 +62,14 @@ struct LiveTab {
     shell: Option<u32>,
     /// 셸이 끝난 뒤에도 남도록 마지막으로 본 폴더를 들고 있는다.
     cwd: Option<PathBuf>,
+}
+
+impl LiveTab {
+    fn refresh_cwd(&mut self) {
+        if let Some(cwd) = self.shell.and_then(growterm_pty::child_cwd) {
+            self.cwd = Some(cwd);
+        }
+    }
 }
 
 struct LiveWindow {
@@ -98,13 +113,13 @@ impl Session {
         self.keep_history.store(keep, Ordering::Relaxed);
     }
 
-    /// 지난번에 저장한 탭들. 더는 없는 폴더는 비운다.
+    /// 지난번에 저장한 창들. 더는 없는 폴더는 비운다.
     pub fn load(&self) -> SavedSession {
         let mut saved: SavedSession = std::fs::read_to_string(&self.file)
             .ok()
             .and_then(|text| toml::from_str(&text).ok())
             .unwrap_or_default();
-        for tab in &mut saved.tabs {
+        for tab in saved.windows.iter_mut().flat_map(|window| &mut window.tabs) {
             tab.cwd.take_if(|cwd| !cwd.is_dir());
             if !self.keep_history.load(Ordering::Relaxed) {
                 tab.history.clear();
@@ -145,10 +160,6 @@ impl Session {
     }
 
     fn set_tabs(&self, id: WindowId, mut tabs: Vec<LiveTab>, active: usize) {
-        // 탭이 없는 창은 곧 닫힌다. 마지막 창이면 그 탭이 되살릴 탭이다.
-        if tabs.is_empty() {
-            return;
-        }
         let mut live = self.live.lock_recover();
         if let Some(before) = live.windows.get(&id) {
             for tab in tabs.iter_mut().filter(|tab| tab.cwd.is_none()) {
@@ -157,6 +168,21 @@ impl Session {
             }
         }
         live.windows.insert(id, LiveWindow { tabs, active });
+    }
+
+    /// 창의 마지막 탭을 닫는다. 내용은 버리고, 다음 실행이 시작할 폴더만 남긴다.
+    /// 셸이 살아 있을 때 불러야 지금 폴더를 읽는다.
+    pub fn last_tab_closed(&self, id: WindowId) {
+        let mut live = self.live.lock_recover();
+        let Some(window) = live.windows.get_mut(&id) else { return };
+        let mut closed = window.tabs.swap_remove(window.active);
+        closed.refresh_cwd();
+        let folder_only = LiveTab {
+            terminal: Arc::new(Mutex::new(TerminalState::new(1, 1))),
+            shell: None,
+            cwd: closed.cwd,
+        };
+        *window = LiveWindow { tabs: vec![folder_only], active: 0 };
     }
 
     /// 창이 닫혔다. 마지막 창은 앱을 끝낸 것이므로 다음에 되살리도록 남긴다.
@@ -187,7 +213,7 @@ impl Session {
         last.layout = self.layout();
         last.at = Some(now);
         let saved = self.snapshot();
-        if saved.tabs.is_empty() {
+        if saved.windows.is_empty() {
             return;
         }
         let result = toml::to_string(&saved).map_err(io::Error::other).and_then(|text| {
@@ -208,27 +234,19 @@ impl Session {
         let mut live = self.live.lock_recover();
         let mut parts = Vec::new();
         for tab in live.windows.values_mut().flat_map(|window| &mut window.tabs) {
-            if let Some(cwd) = tab.shell.and_then(growterm_pty::child_cwd) {
-                tab.cwd = Some(cwd);
-            }
+            tab.refresh_cwd();
             parts.push((Arc::as_ptr(&tab.terminal) as usize, tab.cwd.clone()));
         }
         hash(&(parts, self.keep_history.load(Ordering::Relaxed)))
     }
 
-    /// 모든 창의 탭을 창 순서대로 한 줄로 늘어놓는다.
     fn snapshot(&self) -> SavedSession {
-        let (active, tabs) = {
+        // 기록을 글로 바꾸는 동안 창들이 기다리지 않게 목록만 베껴 나온다.
+        let (active, windows) = {
             let live = self.live.lock_recover();
-            let mut active = 0;
-            let mut tabs: Vec<LiveTab> = Vec::new();
-            for (id, window) in &live.windows {
-                if live.current == Some(*id) {
-                    active = tabs.len() + window.active;
-                }
-                tabs.extend(window.tabs.iter().cloned());
-            }
-            (active, tabs)
+            let active = live.windows.keys().position(|id| live.current == Some(*id)).unwrap_or(0);
+            let windows: Vec<_> = live.windows.values().map(|w| (w.active, w.tabs.clone())).collect();
+            (active, windows)
         };
         let keep_history = self.keep_history.load(Ordering::Relaxed);
         let save = |tab: LiveTab| SavedTab {
@@ -239,7 +257,11 @@ impl Session {
             },
             cwd: tab.cwd,
         };
-        SavedSession { active, tabs: tabs.into_iter().map(save).collect() }
+        let windows = windows
+            .into_iter()
+            .map(|(active, tabs)| SavedWindow { active, tabs: tabs.into_iter().map(save).collect() })
+            .collect();
+        SavedSession { active, windows }
     }
 }
 
@@ -270,8 +292,6 @@ fn write_private(file: &Path, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use growterm_grid::Grid;
-    use growterm_render_cmd::TerminalPalette;
-    use growterm_vt_parser::VtParser;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicU32;
 
@@ -305,18 +325,22 @@ mod tests {
     }
 
     fn tab(text: &str, cwd: Option<&Path>) -> LiveTab {
-        let mut grid = Grid::new(20, 5);
-        history::replay(&mut grid, text);
-        let state = TerminalState { grid, vt_parser: VtParser::new(), palette: TerminalPalette::default() };
+        let mut state = TerminalState::new(20, 5);
+        history::replay(&mut state.grid, text);
         LiveTab { terminal: Arc::new(Mutex::new(state)), shell: None, cwd: cwd.map(Path::to_path_buf) }
     }
 
-    fn histories(saved: &SavedSession) -> Vec<&str> {
-        saved.tabs.iter().map(|tab| tab.history.trim_end()).collect()
+    /// 창마다 탭들의 기록.
+    fn histories(saved: &SavedSession) -> Vec<Vec<&str>> {
+        saved
+            .windows
+            .iter()
+            .map(|window| window.tabs.iter().map(|tab| tab.history.trim_end()).collect())
+            .collect()
     }
 
     #[test]
-    fn nothing_saved_loads_no_tabs() {
+    fn nothing_saved_loads_no_windows() {
         assert_eq!(Dir::new().session().load(), SavedSession::default());
     }
 
@@ -330,9 +354,10 @@ mod tests {
         session.save();
 
         let saved = dir.session().load();
-        assert_eq!(saved.active, 1);
-        assert_eq!(saved.tabs[0], SavedTab { cwd: Some(work), history: "one\r\n".into() });
-        assert_eq!(saved.tabs[1].history, "\x1b[0;38;5;1m둘\"'\\\x1b[0m\r\n");
+        let window = &saved.windows[0];
+        assert_eq!(window.active, 1);
+        assert_eq!(window.tabs[0], SavedTab { cwd: Some(work), history: "one\r\n".into() });
+        assert_eq!(window.tabs[1].history, "\x1b[0;38;5;1m둘\"'\\\x1b[0m\r\n");
     }
 
     #[test]
@@ -343,11 +368,11 @@ mod tests {
         session.set_tabs(1, vec![tab("kept", Some(&work))], 0);
         session.save();
         std::fs::remove_dir(&work).unwrap();
-        assert_eq!(session.load().tabs, [SavedTab { cwd: None, history: "kept\r\n".into() }]);
+        assert_eq!(session.load().windows[0].tabs, [SavedTab { cwd: None, history: "kept\r\n".into() }]);
     }
 
     #[test]
-    fn tabs_of_every_window_are_saved_and_the_one_in_use_is_active() {
+    fn every_window_is_saved_with_the_one_in_use() {
         let dir = Dir::new();
         let session = dir.session();
         session.set_tabs(1, vec![tab("a", None), tab("b", None)], 0);
@@ -355,8 +380,9 @@ mod tests {
         session.touch(2);
         session.save();
         let saved = session.load();
-        assert_eq!(histories(&saved), ["a", "b", "c", "d"]);
-        assert_eq!(saved.active, 3);
+        assert_eq!(histories(&saved), [["a", "b"], ["c", "d"]]);
+        assert_eq!(saved.active, 1);
+        assert_eq!([saved.windows[0].active, saved.windows[1].active], [0, 1]);
     }
 
     #[test]
@@ -366,10 +392,24 @@ mod tests {
         session.set_tabs(1, vec![tab("a", None)], 0);
         session.set_tabs(2, vec![tab("b", None)], 0);
         session.window_closed(1);
-        session.set_tabs(2, vec![], 0);
         session.window_closed(2);
         session.save();
-        assert_eq!(histories(&session.load()), ["b"]);
+        assert_eq!(histories(&session.load()), [["b"]]);
+    }
+
+    #[test]
+    fn closing_the_last_tab_leaves_only_its_folder() {
+        let dir = Dir::new();
+        let session = dir.session();
+        let closed = tab("secret", Some(&dir.0));
+        session.set_tabs(1, vec![closed.clone(), tab("ended together", None)], 0);
+        session.last_tab_closed(1);
+        // 셸이 끝나며 남긴 출력이 늦게 와도 저장하지 않는다.
+        history::replay(&mut closed.terminal.lock_recover().grid, "late");
+        session.window_closed(1);
+        session.save();
+        let only_folder = SavedTab { cwd: Some(dir.0.clone()), history: String::new() };
+        assert_eq!(session.load().windows[0].tabs, [only_folder]);
     }
 
     #[test]
@@ -381,7 +421,7 @@ mod tests {
         live.cwd = None;
         session.set_tabs(1, vec![live], 0);
         session.save();
-        assert_eq!(session.load().tabs[0].cwd.as_deref(), Some(dir.0.as_path()));
+        assert_eq!(session.load().windows[0].tabs[0].cwd.as_deref(), Some(dir.0.as_path()));
     }
 
     #[test]
@@ -391,12 +431,12 @@ mod tests {
         session.set_tabs(1, vec![tab("secret", Some(&dir.0))], 0);
         session.save();
         session.set_keep_history(false);
-        assert_eq!(histories(&session.load()), [""]);
+        assert_eq!(histories(&session.load()), [[""]]);
 
         // 이미 저장한 기록도 다음 확인 때 지운다.
         session.save_if_due(Instant::now());
         assert!(!std::fs::read_to_string(&session.file).unwrap().contains("secret"));
-        assert_eq!(session.load().tabs[0].cwd.as_deref(), Some(dir.0.as_path()));
+        assert_eq!(session.load().windows[0].tabs[0].cwd.as_deref(), Some(dir.0.as_path()));
     }
 
     #[test]
@@ -410,13 +450,13 @@ mod tests {
 
         history::replay(&mut first.terminal.lock_recover().grid, "b");
         session.save_if_due(start + CHECK_INTERVAL);
-        assert_eq!(histories(&session.load()), ["a"]);
+        assert_eq!(histories(&session.load()), [["a"]]);
         session.save_if_due(start + HISTORY_INTERVAL);
-        assert_eq!(histories(&session.load()), ["ab"]);
+        assert_eq!(histories(&session.load()), [["ab"]]);
 
         session.set_tabs(1, vec![first, tab("c", None)], 0);
         session.save_if_due(start + HISTORY_INTERVAL + CHECK_INTERVAL);
-        assert_eq!(histories(&session.load()), ["ab", "c"]);
+        assert_eq!(histories(&session.load()), [["ab", "c"]]);
     }
 
     #[test]
@@ -451,7 +491,7 @@ mod tests {
         let saved = session.load();
         eprintln!("load {:?}", start.elapsed());
         let start = Instant::now();
-        for tab in &saved.tabs {
+        for tab in &saved.windows[0].tabs {
             history::replay(&mut Grid::new(120, 40), &tab.history);
         }
         eprintln!("replay {:?}", start.elapsed());

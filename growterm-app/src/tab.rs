@@ -49,6 +49,12 @@ pub struct TerminalState {
     pub palette: TerminalPalette,
 }
 
+impl TerminalState {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self { grid: Grid::new(cols, rows), vt_parser: VtParser::new(), palette: TerminalPalette::default() }
+    }
+}
+
 /// 한 번에 나란히 놓는 창의 최대 개수.
 const MAX_TILES: usize = 4;
 
@@ -452,14 +458,9 @@ impl Tab {
         cwd: Option<&std::path::Path>,
         history: &str,
     ) -> Result<Self, std::io::Error> {
-        let mut grid = Grid::new(cols, rows);
-        crate::history::replay(&mut grid, history);
-        let vt_parser = VtParser::new();
-        let terminal = Arc::new(Mutex::new(TerminalState {
-            grid,
-            vt_parser,
-            palette: TerminalPalette::default(),
-        }));
+        let mut state = TerminalState::new(cols, rows);
+        crate::history::replay(&mut state.grid, history);
+        let terminal = Arc::new(Mutex::new(state));
         let dirty = Arc::new(AtomicBool::new(false));
         let sync_output = Arc::new(AtomicBool::new(false));
         let last_pty_output_at = Arc::new(Mutex::new(None));
@@ -1435,13 +1436,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn dummy_tab() -> Tab {
-        let grid = Grid::new(80, 24);
-        let vt_parser = VtParser::new();
-        let terminal = Arc::new(Mutex::new(TerminalState {
-            grid,
-            vt_parser,
-            palette: TerminalPalette::default(),
-        }));
+        let terminal = Arc::new(Mutex::new(TerminalState::new(80, 24)));
         let dirty = Arc::new(AtomicBool::new(false));
         let pty_writer = growterm_pty::PtyWriter::detached();
         Tab {
