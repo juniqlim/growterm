@@ -118,6 +118,9 @@ pub struct Config {
     pub coaching: bool,
     #[serde(default)]
     pub transparent_tab_bar: bool,
+    /// Show each tab's past output again after a restart. It is kept on disk.
+    #[serde(default = "default_true")]
+    pub restore_history: bool,
     #[serde(default = "default_header_opacity")]
     pub header_opacity: f32,
     #[serde(default = "default_unfocused_tint")]
@@ -205,6 +208,7 @@ impl Default for Config {
             response_timer: false,
             coaching: true,
             transparent_tab_bar: false,
+            restore_history: true,
             header_opacity: default_header_opacity(),
             unfocused_tint: default_unfocused_tint(),
             unfocused_tint_color: default_unfocused_tint_color(),

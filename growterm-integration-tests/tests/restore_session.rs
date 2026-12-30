@@ -1,0 +1,133 @@
+//! 앱을 끝냈다가 다시 켜면 탭마다 폴더와 지난 화면이 돌아오는지 확인한다.
+
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use growterm_integration_tests::{build_binary, cleanup, spawn_command};
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct App<'a> {
+    child: Child,
+    dir: &'a Path,
+}
+
+impl<'a> App<'a> {
+    fn start(bin: &str, dir: &'a Path, input: &str) -> Self {
+        let _ = std::fs::remove_file(dir.join("state"));
+        std::fs::write(dir.join("events"), "").unwrap();
+        let child = spawn_command(bin)
+            .env("HOME", dir)
+            .env("GROWTERM_SESSION_FILE", dir.join("session.toml"))
+            // 셸 입력은 화면을 덤프할 때 보낸다.
+            .env("GROWTERM_GRID_DUMP", dir.join("grid"))
+            .env("GROWTERM_TEST_INPUT", input)
+            .env("GROWTERM_TEST_EVENTS", dir.join("events"))
+            .env("GROWTERM_TEST_STATE", dir.join("state"))
+            .spawn()
+            .expect("failed to launch growterm");
+        Self { child, dir }
+    }
+
+    fn press(&self, key: &str) {
+        std::fs::write(self.dir.join("events"), format!("{key}\n")).unwrap();
+    }
+
+    fn wait_for_state(&self, what: &str, ready: impl Fn(&str) -> bool) {
+        wait_until(what, || std::fs::read_to_string(self.dir.join("state")).is_ok_and(|s| ready(&s)));
+    }
+
+    fn wait_for_exit(&mut self) {
+        wait_until("the app ends", || self.child.try_wait().unwrap().is_some());
+    }
+
+    /// Cmd+Q가 하는 일.
+    #[cfg(target_os = "macos")]
+    fn quit(&mut self) {
+        let script = format!(
+            "ObjC.import('AppKit'); $.NSRunningApplication.runningApplicationWithProcessIdentifier({}).terminate",
+            self.child.id()
+        );
+        let status = Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).status().unwrap();
+        assert!(status.success());
+        self.wait_for_exit();
+    }
+}
+
+impl Drop for App<'_> {
+    fn drop(&mut self) {
+        cleanup(&mut self.child, &self.dir.join("grid"));
+    }
+}
+
+fn tab_count(state: &str) -> usize {
+    state.lines().find_map(|l| l.strip_prefix("tabs:")).map_or(0, |tabs| tabs.split(',').count())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn quitting_and_starting_again_brings_back_every_tab() {
+    let bin = build_binary();
+    let dir = std::env::temp_dir().join(format!("growterm_session_{}", std::process::id()));
+    let work = dir.join("work dir");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+
+    {
+        let mut app = App::start(&bin, &dir, &format!("cd '{}'; echo first-$((40+2))\n", work.display()));
+        app.wait_for_state("the first tab's output", |s| s.contains("first-42"));
+        app.press("key 17 cmd");
+        app.wait_for_state("a second tab", |s| tab_count(s) == 2 && !s.contains("first-42"));
+        app.quit();
+    }
+
+    {
+        let mut app = App::start(&bin, &dir, "pwd -P > started_here\n");
+        app.wait_for_state("both tabs", |s| tab_count(s) == 2);
+        wait_until("the shell starts in its folder", || work.join("started_here").exists());
+        app.press("key 18 cmd");
+        app.wait_for_state("the first tab's past output", |s| s.contains("first-42"));
+        app.quit();
+    }
+
+    // 되살린 기록은 한 번 더 껐다 켜도 남는다.
+    {
+        let app = App::start(&bin, &dir, "");
+        app.wait_for_state("the output again", |s| tab_count(s) == 2 && s.contains("first-42"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn a_killed_app_still_restarts_in_the_last_directory() {
+    let bin = build_binary();
+    let dir = std::env::temp_dir().join(format!("growterm_session_killed_{}", std::process::id()));
+    let work = dir.join("work dir");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+
+    {
+        let _app = App::start(&bin, &dir, &format!("cd '{}'\n", work.display()));
+        wait_until("the directory is saved", || {
+            std::fs::read_to_string(dir.join("session.toml"))
+                .is_ok_and(|s| s.contains(&format!("cwd = \"{}\"", work.display())))
+        });
+    }
+
+    {
+        let _app = App::start(&bin, &dir, "pwd -P > started_here\n");
+        wait_until("the new shell starts there", || work.join("started_here").exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -444,17 +444,16 @@ impl Tab {
         self.terminal.lock_recover().grid.visible_rows().start as u32 + screen_row as u32
     }
 
-    pub fn spawn(rows: u16, cols: u16, window: Arc<MacWindow>) -> Result<Self, std::io::Error> {
-        Self::spawn_with_cwd(rows, cols, window, None)
-    }
-
-    pub fn spawn_with_cwd(
+    /// `history`는 지난 화면 기록으로, 새 셸의 출력보다 위에 놓인다.
+    pub fn spawn(
         rows: u16,
         cols: u16,
         window: Arc<MacWindow>,
         cwd: Option<&std::path::Path>,
+        history: &str,
     ) -> Result<Self, std::io::Error> {
-        let grid = Grid::new(cols, rows);
+        let mut grid = Grid::new(cols, rows);
+        crate::history::replay(&mut grid, history);
         let vt_parser = VtParser::new();
         let terminal = Arc::new(Mutex::new(TerminalState {
             grid,

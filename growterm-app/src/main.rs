@@ -4,7 +4,7 @@ mod config;
 mod copy_mode;
 mod frame;
 mod header;
-mod last_cwd;
+mod history;
 mod search_mode;
 mod overlay;
 mod pointer;
@@ -12,6 +12,7 @@ mod pomodoro;
 mod platform;
 mod response_timer;
 mod selection;
+mod session;
 mod shortcuts;
 mod tab;
 mod test_driver;
@@ -101,9 +102,14 @@ fn main() {
     let window_size = config.window_size();
     let window_position = config.window_position();
 
+    let session = session::session();
+    session.set_keep_history(config.restore_history);
+    let saved = session.load();
+    session.start_saving();
+
     crate::platform::run(window_size, window_position, move |window, rx| {
         // launch_window는 메인 스레드(setup 콜백) 컨텍스트에서 호출되어야 한다
         // (GpuDrawer 생성이 UI 스레드를 요구).
-        app::launch_window(window, rx, config, None, last_cwd::last_cwd().load());
+        app::launch_window(window, rx, config, app::Opening::Restored(saved));
     });
 }

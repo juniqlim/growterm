@@ -1,10 +1,10 @@
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use growterm_gpu_draw::GpuDrawer;
-use crate::last_cwd::last_cwd;
+use crate::session::{session, SavedSession, SavedTab};
 use crate::lock::LockRecover;
 use crate::platform::{AppEvent, MacWindow, Modifiers};
 
@@ -192,12 +192,26 @@ fn close_tab_outcome(remaining_tabs: usize) -> CloseTabOutcome {
     }
 }
 
+/// 새 창이 처음에 담을 탭.
+pub enum Opening {
+    /// 다른 창에서 떼어낸 탭
+    Moved(Tab),
+    /// 지난번에 저장한 탭들. 없으면 새 탭 하나로 시작한다.
+    Restored(SavedSession),
+}
+
+impl Opening {
+    fn fresh() -> Self {
+        Self::Restored(SavedSession::default())
+    }
+}
+
 /// Open another window in this process, with `tab` in it or a fresh one.
 fn open_window(config: &crate::config::Config, tab: Option<Tab>) {
     let size = config.window_size();
     let config = config.clone();
     crate::platform::spawn_window(size, None, move |window, rx| {
-        launch_window(window.clone(), rx, config, tab, None);
+        launch_window(window.clone(), rx, config, tab.map_or_else(Opening::fresh, Opening::Moved));
         window.focus();
     });
 }
@@ -207,7 +221,7 @@ fn focus_window(id: Option<crate::window_registry::WindowId>) {
     let Some(id) = id else { return };
     if let Some(window) = crate::window_registry::windows().get(id) {
         window.focus();
-        last_cwd().touch(id);
+        session().touch(id);
     }
 }
 
@@ -295,8 +309,7 @@ pub fn launch_window(
     window: Arc<MacWindow>,
     rx: mpsc::Receiver<AppEvent>,
     config: crate::config::Config,
-    initial_tab: Option<Tab>,
-    start_dir: Option<std::path::PathBuf>,
+    opening: Opening,
 ) {
     let (width, height) = window.inner_size();
     let rx = crate::test_driver::attach(rx);
@@ -305,14 +318,15 @@ pub fn launch_window(
     let drawer = GpuDrawer::new(window.clone(), width, height, font_size, font_path.as_deref());
     let window_id = crate::window_registry::windows().register(window.clone());
     // 새 창은 앞에 뜨므로 입력이 없어도 쓰는 창이다.
-    last_cwd().touch(window_id);
+    session().touch(window_id);
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(window.clone(), rx, drawer, config, initial_tab, start_dir, window_id);
+            run(window.clone(), rx, drawer, config, opening, window_id);
         }));
         // 정상 종료든 패닉이든 이 창은 사라진다 — 목록에 남기면 죽은 창으로
         // 포커스를 옮기거나 탭을 보내게 된다.
         crate::window_registry::windows().unregister(window_id);
+        session().window_closed(window_id);
         if let Err(e) = result {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
                 s.to_string()
@@ -372,8 +386,7 @@ pub fn run(
     rx: mpsc::Receiver<AppEvent>,
     mut drawer: GpuDrawer,
     mut config: crate::config::Config,
-    initial_tab: Option<Tab>,
-    start_dir: Option<std::path::PathBuf>,
+    opening: Opening,
     window_id: crate::window_registry::WindowId,
 ) {
     let (cell_w, cell_h) = drawer.cell_size();
@@ -384,29 +397,41 @@ pub fn run(
 
     let mut tabs = TabManager::new();
 
-    // Spawn initial tab (no tab bar for single tab)
     let mut header = Header::new(config.transparent_tab_bar, config.header_opacity);
     header.set_title_height(window.title_bar_height() as f32);
-    let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), header.covering_height());
-    match initial_tab {
-        Some(tab) => {
+    match opening {
+        Opening::Moved(tab) => {
             // tear-off로 넘어온 탭: redraw 대상을 이 창으로 바꾸고, add 후
             // 이 창 크기에 맞춰 grid/PTY를 리사이즈한다.
             tab.set_window(window.clone());
             tabs.add_tab(tab);
+            let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), header.covering_height());
             resize_all_tabs(&mut tabs, cols, rows);
         }
-        None => match Tab::spawn_with_cwd(rows, cols, window.clone(), start_dir.as_deref())
-            // 저장된 폴더에 들어갈 수 없더라도 창은 떠야 한다.
-            .or_else(|_| Tab::spawn(rows, cols, window.clone())) {
-            Ok(tab) => {
-                tabs.add_tab(tab);
+        Opening::Restored(mut saved) => {
+            if saved.tabs.is_empty() {
+                saved.tabs.push(SavedTab::default());
             }
-            Err(e) => {
-                eprintln!("Failed to spawn PTY: {e}");
+            // 탭이 둘 이상이면 탭 바가 뜬다.
+            let rows = if saved.tabs.len() > 1 {
+                tabs.term_rows_with_tab_bar(height, cell_h, drawer.tab_bar_height(), header.covering_height())
+            } else {
+                tabs.term_rows(height, cell_h, drawer.tab_bar_height(), header.covering_height())
+            };
+            for SavedTab { cwd, history } in &saved.tabs {
+                match Tab::spawn(rows, cols, window.clone(), cwd.as_deref(), history)
+                    // 저장된 폴더에 들어갈 수 없더라도 탭은 떠야 한다.
+                    .or_else(|_| Tab::spawn(rows, cols, window.clone(), None, history))
+                {
+                    Ok(tab) => tabs.add_tab(tab),
+                    Err(e) => eprintln!("Failed to spawn PTY: {e}"),
+                }
+            }
+            if tabs.tab_count() == 0 {
                 return;
             }
-        },
+            tabs.switch_to(saved.active);
+        }
     }
 
     // Periodic 1-second redraw for pomodoro timer display
@@ -437,7 +462,7 @@ pub fn run(
     let mut test_drop_sent = false;
     let mut response_timer_enabled = config.response_timer;
     if response_timer_enabled {
-        if let Some(tab) = tabs.active_tab_mut() {
+        for tab in tabs.tabs_mut() {
             tab.response_timer.set_enabled(true);
         }
         window.set_response_timer_checked(true);
@@ -531,9 +556,6 @@ pub fn run(
             let index = $index;
             let had_tab_bar = tabs.show_tab_bar();
             let closing_active = index == tabs.active_index();
-            if closing_active {
-                record_cwd(&tabs, window_id);
-            }
             tabs.close_tab(index);
             if closing_active {
                 restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
@@ -545,12 +567,11 @@ pub fn run(
     }
 
     let mut flog = FreezeLog::new();
-    let mut cwd_checked_at = Instant::now();
-    const CWD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
     let test_state_path = crate::test_driver::state_path();
     let mut last_test_state = String::new();
 
     loop {
+        session().update(window_id, &tabs);
         // 앞 이벤트의 처리가 모두 끝난 상태만 적힌다.
         if let Some(path) = &test_state_path {
             let state = describe_state(&window, &drawer, &tabs, &sel, &header);
@@ -583,13 +604,7 @@ pub fn run(
             }
         }
         if matches!(event, AppEvent::KeyInput { .. } | AppEvent::TextCommit(_) | AppEvent::MouseDown(..)) {
-            last_cwd().touch(window_id);
-        }
-        // Cmd+Q는 CloseRequested 없이 프로세스를 끝내므로 쓰는 동안에도 저장해 둔다.
-        // 1초마다 오는 RedrawRequested가 이 확인을 깨운다.
-        if cwd_checked_at.elapsed() >= CWD_CHECK_INTERVAL {
-            cwd_checked_at = Instant::now();
-            record_cwd(&tabs, window_id);
+            session().touch(window_id);
         }
         // 탭이 창을 옮기는 사이에 셸이 끝나면 ShellExited는 예전 창으로 가므로,
         // 그 이벤트만 기다리지 않고 매번 확인한다.
@@ -687,7 +702,7 @@ pub fn run(
                                 let origin = window.clone();
                                 crate::platform::spawn_window(config.window_size(), None, move |window, rx| {
                                     window.tile_on_screen_of(&origin, crate::tab::tile_at(index, count));
-                                    launch_window(window.clone(), rx, cfg, Some(tab), None);
+                                    launch_window(window.clone(), rx, cfg, Opening::Moved(tab));
                                     if index == split.focus {
                                         window.focus();
                                     }
@@ -723,7 +738,7 @@ pub fn run(
                             // After adding a tab, tab bar will show — compute rows with tab bar
                             let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), header.covering_height());
                             let active_cwd = active_cwd(&tabs);
-                            match Tab::spawn_with_cwd(term_rows, cols, window.clone(), active_cwd.as_deref()) {
+                            match Tab::spawn(term_rows, cols, window.clone(), active_cwd.as_deref(), "") {
                                 Ok(mut tab) => {
                                     tab.response_timer.set_enabled(response_timer_enabled);
                                     save_tab_state(&mut copy_mode, &mut sel, &mut tabs);
@@ -744,6 +759,10 @@ pub fn run(
                             do_render!();
                         }
                         Action::CloseTab => {
+                            if tabs.tab_count() == 1 {
+                                // 셸이 살아 있어야 폴더를 읽는다.
+                                session().save();
+                            }
                             close_tab!(tabs.active_index());
                             if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
                                 window.close();
@@ -1450,6 +1469,7 @@ pub fn run(
                     refit_tabs(&mut tabs, &window, &drawer, &header);
                 }
                 header.set_opacity(new_config.header_opacity);
+                session().set_keep_history(new_config.restore_history);
                 copy_mode_action_map = new_config.copy_mode_keys.build_action_map();
                 config = new_config;
                 update_title!();
@@ -1459,8 +1479,9 @@ pub fn run(
                 // 이 창만 닫고 run 루프를 종료한다. 루프 탈출 시 TabManager 등이
                 // drop되어 이 창의 PTY가 정리된다. 마지막 창이면 NSWindow close가
                 // 앱 종료를 트리거한다(멀티창에서 다른 창은 계속 유지).
-                last_cwd().touch(window_id);
-                record_cwd(&tabs, window_id);
+                session().touch(window_id);
+                // 셸이 살아 있어야 폴더를 읽는다.
+                session().save();
                 window.close();
                 break;
             }
@@ -1474,16 +1495,6 @@ fn active_cwd(tabs: &TabManager) -> Option<std::path::PathBuf> {
     tabs.active_tab()
         .and_then(|t| t.pty_writer.child_pid())
         .and_then(growterm_pty::child_cwd)
-}
-
-/// 활성 탭 셸의 현재 경로를 다음 실행의 시작 경로로 남긴다.
-fn record_cwd(tabs: &TabManager, window_id: crate::window_registry::WindowId) {
-    if !last_cwd().is_active(window_id) {
-        return;
-    }
-    if let Some(cwd) = active_cwd(tabs) {
-        last_cwd().record(window_id, &cwd);
-    }
 }
 
 /// Hand a URL to the desktop's handler. The command differs per platform,

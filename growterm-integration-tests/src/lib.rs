@@ -70,8 +70,8 @@ pub fn spawn_command(bin: &str) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env("GROWTERM_DISABLE_APP_RELAUNCH", "1")
         .env("ZDOTDIR", test_shell::clean_zdotdir())
-        // 빈 경로는 읽기도 쓰기도 실패한다: 사용자의 마지막 경로를 건드리지 않고 홈에서 시작한다.
-        .env("GROWTERM_LAST_CWD_FILE", "")
+        // 빈 경로면 저장하지 않는다: 사용자의 세션을 건드리지 않고 홈에서 새로 시작한다.
+        .env("GROWTERM_SESSION_FILE", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

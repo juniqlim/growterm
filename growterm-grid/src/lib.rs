@@ -528,6 +528,16 @@ impl Grid {
         &self.scrollback
     }
 
+    /// The scrollback and the screen, oldest first. While a full-screen program
+    /// is up, these are the rows it will leave behind, not the ones it draws.
+    pub fn primary_rows(&self) -> impl Iterator<Item = &Vec<Cell>> {
+        let (scrollback, cells) = match &self.saved_screen {
+            Some(saved) => (&saved.scrollback, &saved.cells),
+            None => (&self.scrollback, &self.cells),
+        };
+        scrollback.iter().chain(cells)
+    }
+
     /// The rows on screen now, counted from the oldest row of the scrollback.
     pub fn visible_rows(&self) -> std::ops::Range<usize> {
         let first = self.scrollback.len().saturating_sub(self.scroll_offset);
