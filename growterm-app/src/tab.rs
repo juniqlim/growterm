@@ -8,7 +8,7 @@ use crate::lock::LockRecover;
 
 use growterm_gpu_draw::TabHover;
 use growterm_grid::Grid;
-use crate::platform::MacWindow;
+use crate::platform::{AppEvent, MacWindow};
 use growterm_pty::PtyWriter;
 use growterm_render_cmd::TerminalPalette;
 use growterm_types::{Rgb, TerminalCommand, Tile};
@@ -35,6 +35,8 @@ pub struct Tab {
     pub kitty_keyboard_flags: Arc<AtomicU16>,
     pub copy_mode: CopyMode,
     pub selection: Selection,
+    /// 셸이 끝나 PTY가 닫혔다. 탭을 가진 창이 보고 탭을 닫는다.
+    exited: Arc<AtomicBool>,
     /// io 스레드가 redraw를 보낼 현재 소속 창. tear-off로 탭을 다른 창으로
     /// 옮길 때 set_window로 교체되어, PTY 출력이 올바른 창을 갱신하게 한다.
     /// 단위 테스트에서는 창 없이 None으로 둔다(redraw는 무해하게 생략됨).
@@ -261,6 +263,11 @@ impl TabManager {
         }
     }
 
+    /// 셸이 끝났는데 아직 닫지 않은 탭의 순번.
+    pub fn exited_tab(&self) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.exited.load(Ordering::Relaxed))
+    }
+
     pub fn close_active(&mut self) -> Option<Tab> {
         let idx = self.active;
         self.close_tab(idx)
@@ -457,6 +464,7 @@ impl Tab {
         let mouse_sgr = Arc::new(AtomicBool::new(false));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let redraw_window = Arc::new(Mutex::new(Some(window)));
+        let exited = Arc::new(AtomicBool::new(false));
         let pty_writer = match growterm_pty::spawn_with_cwd(rows, cols, cwd) {
             Ok((reader, writer)) => {
                 let responder = writer.responder();
@@ -472,6 +480,7 @@ impl Tab {
                     Arc::clone(&mouse_sgr),
                     Arc::clone(&kitty_keyboard_flags),
                     Arc::clone(&redraw_window),
+                    Arc::clone(&exited),
                 );
                 writer
             }
@@ -493,6 +502,7 @@ impl Tab {
             kitty_keyboard_flags,
             copy_mode: CopyMode::new(),
             selection: Selection::default(),
+            exited,
             redraw_window,
         })
     }
@@ -510,6 +520,7 @@ fn start_io_thread(
     mouse_sgr: Arc<AtomicBool>,
     negotiated_kitty_keyboard_flags: Arc<AtomicU16>,
     redraw_window: Arc<Mutex<Option<Arc<MacWindow>>>>,
+    exited: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 65536];
@@ -626,8 +637,9 @@ fn start_io_thread(
                 }
             }
         }
+        exited.store(true, Ordering::Relaxed);
         if let Some(w) = redraw_window.lock().unwrap().as_ref() {
-            w.request_redraw();
+            w.send(AppEvent::ShellExited);
         }
     });
 }
@@ -1443,6 +1455,7 @@ mod tests {
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             copy_mode: CopyMode::new(),
             selection: Selection::default(),
+            exited: Arc::new(AtomicBool::new(false)),
             redraw_window: Arc::new(Mutex::new(None)),
         }
     }
@@ -1552,6 +1565,22 @@ mod tests {
         let removed = mgr.close_active();
         assert!(removed.is_some());
         assert_eq!(mgr.tab_count(), 0);
+    }
+
+    #[test]
+    fn exited_tab_is_the_one_whose_shell_ended() {
+        let mut mgr = TabManager::new();
+        for _ in 0..3 {
+            mgr.add_tab(dummy_tab());
+        }
+        assert_eq!(mgr.exited_tab(), None);
+
+        mgr.tabs()[1].exited.store(true, Ordering::Relaxed);
+        assert_eq!(mgr.exited_tab(), Some(1));
+
+        mgr.close_tab(1);
+        assert_eq!(mgr.exited_tab(), None);
+        assert_eq!(mgr.tab_count(), 2);
     }
 
     #[test]

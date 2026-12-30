@@ -550,6 +550,25 @@ pub fn run(
         }};
     }
 
+    /// Close a tab, leaving the window to the caller if it was the last one.
+    macro_rules! close_tab {
+        ($index:expr) => {{
+            let index = $index;
+            let had_tab_bar = tabs.show_tab_bar();
+            let closing_active = index == tabs.active_index();
+            if closing_active {
+                record_cwd(&tabs, window_id);
+            }
+            tabs.close_tab(index);
+            if closing_active {
+                restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
+            }
+            if had_tab_bar && !tabs.show_tab_bar() {
+                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+            }
+        }};
+    }
+
     let mut flog = FreezeLog::new();
     let mut cwd_checked_at = Instant::now();
     const CWD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -586,6 +605,20 @@ pub fn run(
         if cwd_checked_at.elapsed() >= CWD_CHECK_INTERVAL {
             cwd_checked_at = Instant::now();
             record_cwd(&tabs, window_id);
+        }
+        // 탭이 창을 옮기는 사이에 셸이 끝나면 ShellExited는 예전 창으로 가므로,
+        // 그 이벤트만 기다리지 않고 매번 확인한다.
+        if tabs.exited_tab().is_some() {
+            while let Some(index) = tabs.exited_tab() {
+                close_tab!(index);
+            }
+            if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
+                window.close();
+                break;
+            }
+            // 끌던 탭의 순번이 달라졌을 수 있다.
+            tab_dragging = None;
+            do_render!();
         }
         let under_title_bar = tabs.active_tab()
             .map(|t| crate::tab::slides_under_title_bar(&t.terminal.lock_recover().grid))
@@ -731,16 +764,10 @@ pub fn run(
                             do_render!();
                         }
                         Action::CloseTab => {
-                            let had_tab_bar = tabs.show_tab_bar();
-                            record_cwd(&tabs, window_id);
-                            tabs.close_active();
+                            close_tab!(tabs.active_index());
                             if close_tab_outcome(tabs.tab_count()) == CloseTabOutcome::CloseWindow {
                                 window.close();
                                 break;
-                            }
-                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
-                            if had_tab_bar && !tabs.show_tab_bar() {
-                                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
                             }
                             do_render!();
                         }
@@ -1143,18 +1170,8 @@ pub fn run(
                 if let Some(id) = tab_close_pressed.take() {
                     let released_on = tab_hover!().filter(|h| h.on_close).map(|h| h.index);
                     if let Some(index) = tabs.index_of(id).filter(|i| Some(*i) == released_on) {
-                        let closing_active = index == tabs.active_index();
-                        if closing_active {
-                            record_cwd(&tabs, window_id);
-                        }
-                        tabs.close_tab(index);
-                        if closing_active {
-                            restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
-                        }
                         // 닫기 버튼은 탭 바가 있을 때만 있으므로 탭이 하나는 남는다.
-                        if !tabs.show_tab_bar() {
-                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
-                        }
+                        close_tab!(index);
                     }
                     do_render!();
                     continue;
@@ -1477,6 +1494,8 @@ pub fn run(
                     }
                 }
             }
+            // 위에서 이미 닫았다.
+            AppEvent::ShellExited => {}
             AppEvent::TabsReceived => {
                 for (from, mut received) in crate::window_registry::windows().take_received(window_id) {
                     for tab in &mut received {

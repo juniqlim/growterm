@@ -47,6 +47,8 @@ pub enum AppEvent {
     MergeInto(u64),
     /// 다른 창이 넘긴 탭이 도착함
     TabsReceived,
+    /// 이 창에 있는 탭의 셸이 끝남
+    ShellExited,
     /// 설정 파일 리로드
     ReloadConfig,
     /// 다른 창이 설정을 리로드했으니 이 창도 다시 읽으라는 요청
