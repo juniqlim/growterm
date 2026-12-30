@@ -280,6 +280,9 @@ impl MacWindow {
         dispatch_async_main(move || view.send_event(event));
     }
 
+    /// 앱이 뜰 때의 첫 창에만 쓴다. 이미 앱이 앞에 있을 때 만든 창에 쓰면 한글이
+    /// 자모로 풀릴 수 있다. 그때는 `show_without_focus` 다음에 `focus`를 부른다.
+    /// 확인: growterm-integration-tests/tests/hangul_jamo_input.rs
     pub fn show(&self) {
         self.ns_window.makeKeyAndOrderFront(None);
     }
