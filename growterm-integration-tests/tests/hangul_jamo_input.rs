@@ -2,7 +2,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use growterm_integration_tests::{
-    activate_by_pid, build_binary, cleanup, korean_input_source_selected, parse_dump_rows,
+    activate_by_pid, build_binary, bundle_for_ime, cleanup, korean_input_source_selected, parse_dump_rows,
     spawn_with_dump, wait_for_dump, wait_for_dump_matching,
 };
 
@@ -21,7 +21,7 @@ fn osascript_jamo_keystroke_produces_composed_hangul() {
         return;
     }
 
-    let bin = build_binary();
+    let bin = bundle_for_ime(&build_binary());
     let dump_path = std::env::temp_dir().join(format!(
         "growterm_jamo_{}.txt",
         std::process::id()
@@ -91,7 +91,7 @@ fn composes_after(name: &str, steps: &[&str]) {
         return;
     }
 
-    let bin = build_binary();
+    let bin = bundle_for_ime(&build_binary());
     let dump_path = std::env::temp_dir().join(format!("growterm_{name}_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&dump_path);
     let mut child = spawn_with_dump(&bin, &dump_path);
@@ -103,7 +103,7 @@ fn composes_after(name: &str, steps: &[&str]) {
         typed = typed.and_then(|()| press(step));
         std::thread::sleep(Duration::from_millis(1500));
     }
-    // 입력기는 새 창의 첫 음절을 놓치기도 하므로 두 번 친다.
+    // 입력기가 이 앱을 처음 보는 컴퓨터에서는 첫 음절을 놓치므로 두 번 친다.
     for code in [5, 40, 1, 15, 46, 3, 5, 40, 1, 15, 46, 3, 49] {
         typed = typed.and_then(|()| press(&format!("key code {code}")));
     }

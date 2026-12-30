@@ -34,6 +34,36 @@ pub fn build_binary() -> String {
     format!("{target_dir}/debug/growterm")
 }
 
+/// Put the binary in an .app of its own and return the path to run.
+///
+/// The Korean input method remembers apps by bundle identifier. It fails to
+/// compose the first syllable in one it has not met, and a bare binary is
+/// unknown to it every time.
+pub fn bundle_for_ime(bin: &str) -> String {
+    let contents = format!("{bin}-ime-test.app/Contents");
+    std::fs::create_dir_all(format!("{contents}/MacOS")).unwrap();
+    std::fs::write(
+        format!("{contents}/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>growterm</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.juniqlim.growterm.ime-test</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+</dict>
+</plist>"#,
+    )
+    .unwrap();
+    let bundled = format!("{contents}/MacOS/growterm");
+    // Overwriting a signed binary in place gets the next launch killed.
+    let _ = std::fs::remove_file(&bundled);
+    std::fs::copy(bin, &bundled).unwrap();
+    bundled
+}
+
 /// The app with none of the test inputs set, running a clean shell.
 pub fn spawn_command(bin: &str) -> Command {
     let mut cmd = Command::new(bin);
