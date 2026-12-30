@@ -1259,7 +1259,7 @@ fn encode_osc_color_query_response(code: u8, color: Rgb) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use growterm_render_cmd::TerminalPalette;
 
@@ -1430,7 +1430,7 @@ mod tests {
         assert!(mgr.active_tab().is_none());
     }
 
-    fn dummy_tab() -> Tab {
+    pub(crate) fn dummy_tab() -> Tab {
         let grid = Grid::new(80, 24);
         let vt_parser = VtParser::new();
         let terminal = Arc::new(Mutex::new(TerminalState {

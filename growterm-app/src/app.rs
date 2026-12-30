@@ -43,6 +43,7 @@ impl FreezeLog {
     }
 }
 use crate::copy_mode::CopyMode;
+use crate::header::Header;
 use crate::overlay::{self, Overlay};
 use crate::pomodoro::{Pomodoro, TickResult};
 use crate::search_mode::SearchMode;
@@ -166,22 +167,22 @@ fn refit_tabs(
     tabs: &mut TabManager,
     window: &MacWindow,
     drawer: &GpuDrawer,
-    title_bar_height: f32,
+    header: &Header,
 ) {
     let (cw, ch) = drawer.cell_size();
     let (w, h) = window.inner_size();
     let cols = (w as f32 / cw).floor().max(1.0) as u16;
-    let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
+    let rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), header.covering_height());
     resize_all_tabs(tabs, cols, rows);
 }
 
-/// Height of the title bar lying over the content — only when it is transparent.
-fn covered_by_title_bar(window: &MacWindow, transparent: bool) -> f32 {
-    if transparent {
-        window.title_bar_height() as f32
-    } else {
-        0.0
-    }
+/// Make the title bar transparent or not. Its height is only right after the
+/// window has changed.
+fn apply_transparent_mode(window: &MacWindow, header: &mut Header, transparent: bool) {
+    header.set_transparent(transparent);
+    window.set_transparent_tab_bar_checked(transparent);
+    window.set_transparent_mode(transparent);
+    header.set_title_height(window.title_bar_height() as f32);
 }
 
 /// Resize all tabs to the given grid dimensions.
@@ -416,8 +417,9 @@ pub fn run(
     let mut tabs = TabManager::new();
 
     // Spawn initial tab (no tab bar for single tab)
-    let mut title_bar_height = covered_by_title_bar(&window, config.transparent_tab_bar);
-    let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), title_bar_height);
+    let mut header = Header::new(config.transparent_tab_bar, config.header_opacity);
+    header.set_title_height(window.title_bar_height() as f32);
+    let rows = tabs.term_rows(height, cell_h, drawer.tab_bar_height(), header.covering_height());
     match initial_tab {
         Some(tab) => {
             // tear-off로 넘어온 탭: redraw 대상을 이 창으로 바꾸고, add 후
@@ -488,12 +490,8 @@ pub fn run(
     pomodoro.set_coaching(coaching_enabled);
     window.set_coaching_checked(coaching_enabled);
     window.set_coaching_menu_enabled(config.pomodoro);
-    let mut transparent_tab_bar = config.transparent_tab_bar;
-    let mut header_opacity = config.header_opacity;
-    window.set_transparent_tab_bar_checked(transparent_tab_bar);
     window.watch_config(crate::config::config_path(), crate::config::pomodoro_reset_path());
-    window.set_transparent_mode(transparent_tab_bar);
-    title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
+    apply_transparent_mode(&window, &mut header, config.transparent_tab_bar);
     let mut overlay = Overlay::default();
     let mut scrollbar_dragging = false;
     const SCROLLBAR_HIT_WIDTH: f32 = 20.0;
@@ -508,7 +506,7 @@ pub fn run(
             if tab_dragging.is_some() {
                 None
             } else {
-                tabs.tab_hover_at(mouse_pos.0, mouse_pos.1, window.inner_size().0 as f32, drawer.tab_bar_height(), title_bar_height)
+                tabs.tab_hover_at(mouse_pos.0, mouse_pos.1, window.inner_size().0 as f32, drawer.tab_bar_height(), header.covering_height())
             }
         };
     }
@@ -539,7 +537,7 @@ pub fn run(
                 None
             };
             let hover = tab_hover!();
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, overlay.underlined(), pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, overlay.flashing_rows(now), tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, overlay.underlined(), pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, overlay.flashing_rows(now), tab_dragging, hover, &header, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
@@ -583,7 +581,7 @@ pub fn run(
                 restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
             }
             if had_tab_bar && !tabs.show_tab_bar() {
-                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                refit_tabs(&mut tabs, &window, &drawer, &header);
             }
         }};
     }
@@ -597,7 +595,7 @@ pub fn run(
     loop {
         // 앞 이벤트의 처리가 모두 끝난 상태만 적힌다.
         if let Some(path) = &test_state_path {
-            let state = describe_state(&window, &drawer, &tabs, &sel, title_bar_height);
+            let state = describe_state(&window, &drawer, &tabs, &sel, &header);
             if state != last_test_state {
                 write_whole(&path.to_string_lossy(), state.as_bytes());
                 last_test_state = state;
@@ -649,20 +647,15 @@ pub fn run(
             tab_dragging = None;
             do_render!();
         }
-        let under_title_bar = tabs.active_tab()
-            .map(|t| crate::tab::slides_under_title_bar(&t.terminal.lock_recover().grid))
-            .unwrap_or(false);
-        /// Where the terminal's first row starts, below the bars.
-        macro_rules! content_y {
-            () => {
-                tabs.mouse_y_offset(drawer.tab_bar_height(), title_bar_height, under_title_bar)
-            };
-        }
+        // Where the terminal's first row starts, below the bars.
+        let content_top = tabs.active_tab().map_or(0.0, |t| {
+            header.content_top(&tabs, drawer.tab_bar_height(), &t.terminal.lock_recover().grid)
+        });
         /// The absolute row and the column under the pointer.
         macro_rules! cell_at {
             ($x:expr, $y:expr) => {{
                 let (cw, ch) = drawer.cell_size();
-                let (row, col) = selection::mouse_pixel_to_cell($x as f32, $y as f32, cw, ch, content_y!());
+                let (row, col) = selection::mouse_pixel_to_cell($x as f32, $y as f32, cw, ch, content_top);
                 (screen_to_abs_row(&tabs, row), col)
             }};
         }
@@ -748,7 +741,7 @@ pub fn run(
                             restore_tab_state(&mut copy_mode, &mut sel, &mut preedit, &window, &tabs);
                             // 창 크기가 그대로면 Resize가 오지 않으므로 직접 늘린다.
                             if !tabs.show_tab_bar() {
-                                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                                refit_tabs(&mut tabs, &window, &drawer, &header);
                             }
                             do_render!();
                         }
@@ -770,7 +763,7 @@ pub fn run(
                             let (cols, _rows) = zoom::calc_grid_size(w, h, cw, ch);
                             let had_no_tab_bar = !tabs.show_tab_bar();
                             // After adding a tab, tab bar will show — compute rows with tab bar
-                            let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), title_bar_height);
+                            let term_rows = tabs.term_rows_with_tab_bar(h, ch, drawer.tab_bar_height(), header.covering_height());
                             let active_cwd = active_cwd(&tabs);
                             match Tab::spawn_with_cwd(term_rows, cols, window.clone(), active_cwd.as_deref()) {
                                 Ok(mut tab) => {
@@ -904,7 +897,7 @@ pub fn run(
                             let delta = if action == Action::ZoomIn { 2.0 } else { -2.0 };
                             font_size = zoom::apply_zoom(font_size, delta);
                             drawer.set_font_size(font_size);
-                            refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                            refit_tabs(&mut tabs, &window, &drawer, &header);
                             // Persist the new size so the next launch keeps it
                             config.font_size = font_size;
                             config.save();
@@ -1106,7 +1099,7 @@ pub fn run(
                 }
 
                 // Tab bar click: start drag
-                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height)) {
+                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(header.covering_height())) {
                     let screen_w = window.inner_size().0 as f32;
                     if let Some(index) = tabs.tab_index_at_x(x as f32, screen_w) {
                         tab_dragging = Some(index);
@@ -1117,10 +1110,9 @@ pub fn run(
                 }
 
                 // Mouse tracking: send SGR report to PTY
-                let y_offset = content_y!();
                 let tracking = tabs.active_tab().is_some_and(|t| t.mouse_mode.load(Ordering::Relaxed) > 0);
                 if mouse_press.press(tracking, modifiers) {
-                    report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'M');
+                    report_mouse(&mut tabs, 1, x, y, content_top, drawer.cell_size(), 0, 'M');
                     // Shift+드래그로 남긴 선택은 보통 클릭으로 지운다.
                     if !sel.is_empty() {
                         sel.clear();
@@ -1138,7 +1130,7 @@ pub fn run(
                     });
                     if has_scrollback_content {
                         scrollbar_dragging = true;
-                        apply_scrollbar_drag(&tabs, y, screen_h, content_y!());
+                        apply_scrollbar_drag(&tabs, y, screen_h, content_top);
                         render_with_scrollbar!();
                         continue;
                     }
@@ -1187,14 +1179,13 @@ pub fn run(
                     continue;
                 }
                 // Mouse tracking: send SGR drag report to PTY
-                let y_offset = content_y!();
                 if mouse_press.held_by_program() {
-                    report_mouse(&mut tabs, 2, x, y, y_offset, drawer.cell_size(), 32, 'M');
+                    report_mouse(&mut tabs, 2, x, y, content_top, drawer.cell_size(), 32, 'M');
                     continue;
                 }
                 if scrollbar_dragging {
                     let screen_h = window.inner_size().1 as f32;
-                    apply_scrollbar_drag(&tabs, y, screen_h, content_y!());
+                    apply_scrollbar_drag(&tabs, y, screen_h, content_top);
                     render_with_scrollbar!();
                 } else if sel.active {
                     let (abs_row, col) = cell_at!(x, y);
@@ -1218,7 +1209,7 @@ pub fn run(
                     // 탭바 밖으로 드롭하면 그 탭을 새 창으로 분리(tear-off).
                     // 마지막 탭은 분리하지 않는다(원래 창이 빈 상태가 됨).
                     let in_tab_bar = tabs.show_tab_bar()
-                        && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height));
+                        && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(header.covering_height()));
                     if !in_tab_bar && tabs.tab_count() > 1 {
                         if let Some(tab) = tabs.close_tab(drag_idx) {
                             open_window(&config, Some(tab));
@@ -1242,12 +1233,11 @@ pub fn run(
                     continue;
                 }
                 // Mouse tracking: 누름을 받은 프로그램은 어디서 떼든 알아야 한다.
-                let y_offset = content_y!();
                 if mouse_press.release() {
-                    report_mouse(&mut tabs, 1, x, y, y_offset, drawer.cell_size(), 0, 'm');
+                    report_mouse(&mut tabs, 1, x, y, content_top, drawer.cell_size(), 0, 'm');
                     continue;
                 }
-                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(title_bar_height)) {
+                if tabs.show_tab_bar() && crate::tab::hit_test_tab_bar(y as f32, drawer.tab_bar_height(), tabs.tab_bar_y(header.covering_height())) {
                     continue;
                 }
 
@@ -1325,7 +1315,7 @@ pub fn run(
                 drawer.resize(w, h);
                 let (cw, ch) = drawer.cell_size();
                 let cols = (w as f32 / cw).floor().max(1.0) as u16;
-                let term_rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), title_bar_height);
+                let term_rows = tabs.term_rows(h, ch, drawer.tab_bar_height(), header.covering_height());
                 resize_all_tabs(&mut tabs, cols, term_rows);
                 do_render!();
             }
@@ -1377,11 +1367,8 @@ pub fn run(
                     } else {
                         Some(state.grid.cursor_pos())
                     };
-                    ime_cursor_rect_pixels(
-                        tabs.show_tab_bar(),
-                        drawer.tab_bar_height(),
-                        title_bar_height,
-                        crate::tab::slides_under_title_bar(&state.grid),
+                    calc_cursor_rect(
+                        header.content_top(&tabs, drawer.tab_bar_height(), &state.grid),
                         cw,
                         ch,
                         cursor,
@@ -1394,7 +1381,7 @@ pub fn run(
                 // Update window title with pomodoro + global avg
                 update_title!();
                 let dump_before = grid_dump_path.as_ref().and_then(|_| {
-                    dump_active_tab(&tabs, &preedit, drawer.tab_bar_height(), title_bar_height)
+                    dump_active_tab(&tabs, &preedit, drawer.tab_bar_height(), &header)
                 });
                 if let Some(f) = flog.as_mut() { f.log("render_start"); }
                 do_render!();
@@ -1407,7 +1394,7 @@ pub fn run(
                             &tabs,
                             &preedit,
                             drawer.tab_bar_height(),
-                            title_bar_height,
+                            &header,
                         );
                         if dump != dump_before {
                             continue;
@@ -1495,13 +1482,10 @@ pub fn run(
                 update_title!();
             }
             AppEvent::ToggleTransparentTabBar => {
-                transparent_tab_bar = !transparent_tab_bar;
-                config.transparent_tab_bar = transparent_tab_bar;
+                config.transparent_tab_bar = !header.transparent();
                 config.save();
-                window.set_transparent_tab_bar_checked(transparent_tab_bar);
-                window.set_transparent_mode(transparent_tab_bar);
-                title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
-                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                apply_transparent_mode(&window, &mut header, config.transparent_tab_bar);
+                refit_tabs(&mut tabs, &window, &drawer, &header);
             }
             AppEvent::FocusChanged(focused) => {
                 window_focused = focused;
@@ -1536,7 +1520,7 @@ pub fn run(
                 }
                 // 끌던 탭의 순번이 달라졌을 수 있다.
                 tab_dragging = None;
-                refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                refit_tabs(&mut tabs, &window, &drawer, &header);
                 do_render!();
             }
             AppEvent::ReloadConfig | AppEvent::ConfigReloaded => {
@@ -1565,7 +1549,7 @@ pub fn run(
                     font_size = new_config.font_size;
                     let font_path = resolve_font_path(&new_config.font_family);
                     drawer.set_font(font_path.as_deref(), font_size);
-                    refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                    refit_tabs(&mut tabs, &window, &drawer, &header);
                 }
                 // Apply pomodoro time changes
                 if new_config.pomodoro_work_seconds != config.pomodoro_work_seconds
@@ -1599,13 +1583,10 @@ pub fn run(
                     window.set_coaching_checked(coaching_enabled);
                 }
                 if new_config.transparent_tab_bar != config.transparent_tab_bar {
-                    transparent_tab_bar = new_config.transparent_tab_bar;
-                    window.set_transparent_tab_bar_checked(transparent_tab_bar);
-                    window.set_transparent_mode(transparent_tab_bar);
-                    title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
-                    refit_tabs(&mut tabs, &window, &drawer, title_bar_height);
+                    apply_transparent_mode(&window, &mut header, new_config.transparent_tab_bar);
+                    refit_tabs(&mut tabs, &window, &drawer, &header);
                 }
-                header_opacity = new_config.header_opacity;
+                header.set_opacity(new_config.header_opacity);
                 copy_mode_action_map = new_config.copy_mode_keys.build_action_map();
                 config = new_config;
                 update_title!();
@@ -1666,7 +1647,7 @@ fn dump_active_tab(
     tabs: &TabManager,
     preedit: &str,
     tab_bar_height: f32,
-    title_bar_height: f32,
+    header: &Header,
 ) -> Option<String> {
     let state = tabs.active_tab()?.terminal.lock_recover();
     let grid = &state.grid;
@@ -1674,17 +1655,8 @@ fn dump_active_tab(
     if grid.cells().iter().flatten().all(|c| blank(c.character)) {
         return None;
     }
-    let content_y = |under_title_bar| {
-        crate::tab::content_y_offset(
-            tabs.show_tab_bar(),
-            tab_bar_height,
-            title_bar_height,
-            under_title_bar,
-        )
-    };
-    // Where the first row starts, and how far down the bars reach.
-    let top = content_y(crate::tab::slides_under_title_bar(grid));
-    let covered = content_y(false);
+    let top = header.content_top(tabs, tab_bar_height, grid);
+    let covered = header.bottom(tabs, tab_bar_height);
     let (cursor_row, cursor_col) = grid.cursor_pos();
     let mut dump = format!("cursor:{cursor_row},{cursor_col}\nlayout:{top},{covered}\ngrid:\n");
     for (row_idx, row) in grid.cells().iter().enumerate() {
@@ -1711,20 +1683,20 @@ fn describe_state(
     drawer: &GpuDrawer,
     tabs: &TabManager,
     sel: &Selection,
-    title_bar_height: f32,
+    header: &Header,
 ) -> String {
     let Some(tab) = tabs.active_tab() else { return String::new() };
     let state = tab.terminal.lock_recover();
     let grid = &state.grid;
     let (cell_w, cell_h) = drawer.cell_size();
     let bar_h = drawer.tab_bar_height();
-    let content_y = tabs.mouse_y_offset(bar_h, title_bar_height, crate::tab::slides_under_title_bar(grid));
+    let content_y = header.content_top(tabs, bar_h, grid);
     let ids: Vec<String> = tabs.tabs().iter().map(|t| t.id.to_string()).collect();
     let mut text = format!(
         "window_width:{}\ncell:{cell_w},{cell_h}\ntab_bar:{},{bar_h}\ncontent_y:{content_y}\n\
          grid:{},{}\ntabs:{}\nactive:{}\nmouse_mode:{}\nscroll:{}\nselection:{}\nscreen:\n",
         window.inner_size().0,
-        tabs.tab_bar_y(title_bar_height),
+        tabs.tab_bar_y(header.covering_height()),
         grid.cells().first().map_or(0, Vec::len),
         grid.cells().len(),
         ids.join(","),
@@ -1815,18 +1787,15 @@ fn maybe_remember_title_update(last_title: &mut Option<String>, next_title: Stri
     }
 }
 
-fn ime_cursor_rect_pixels(
-    show_tab_bar: bool,
-    tab_bar_h: f32,
-    title_bar_h: f32,
-    under_title_bar: bool,
+/// 커서가 있는 칸의 위치와 크기 (x, y, 너비, 높이). 물리 픽셀이다.
+fn calc_cursor_rect(
+    content_top: f32,
     cell_w: f32,
     cell_h: f32,
     cursor: Option<(u16, u16)>,
 ) -> Option<(f32, f32, f32, f32)> {
     let (row, col) = cursor?;
-    let y_offset = crate::tab::content_y_offset(show_tab_bar, tab_bar_h, title_bar_h, under_title_bar);
-    Some((col as f32 * cell_w, y_offset + row as f32 * cell_h, cell_w, cell_h))
+    Some((col as f32 * cell_w, content_top + row as f32 * cell_h, cell_w, cell_h))
 }
 
 /// 설정에 잘못된 곳이 있으면 제목 앞에 알린다. 파일을 못 읽은 것이 먼저다.
@@ -1913,7 +1882,7 @@ fn shell_escape(path: &str) -> String {
 }
 
 /// Returns true if the glyph budget was exceeded and another redraw is needed.
-fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, flashing_rows: Option<(u16, u16)>, tab_dragging: Option<usize>, tab_hover: Option<growterm_gpu_draw::TabHover>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
+fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, flashing_rows: Option<(u16, u16)>, tab_dragging: Option<usize>, tab_hover: Option<growterm_gpu_draw::TabHover>, header: &Header, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
     let tab = match tabs.active_tab() {
         Some(t) => t,
         None => return false,
@@ -1934,7 +1903,7 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
     };
 
     let scrollback_len = state.grid.scrollback_len();
-    let under_title_bar = crate::tab::slides_under_title_bar(&state.grid);
+    let content_top = header.content_top(tabs, drawer.tab_bar_height(), &state.grid);
     let rows = state.grid.cells().len();
     let scroll_offset = state.grid.scroll_offset();
     let scrollbar = if show_scrollbar && scrollback_len > 0 {
@@ -2053,8 +2022,7 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
         None
     };
 
-    let y_offset = crate::tab::content_y_offset(show_tab_bar, drawer.tab_bar_height(), title_bar_height, under_title_bar);
-    drawer.draw(&commands, scrollbar, tab_bar.as_ref(), is_break, break_text, transparent_tab_bar, y_offset, title_bar_height, header_opacity, unfocused_tint);
+    drawer.draw(&commands, scrollbar, tab_bar.as_ref(), is_break, break_text, header.transparent(), content_top, header.covering_height(), header.opacity(), unfocused_tint);
     false
 }
 
@@ -2446,33 +2414,16 @@ mod tests {
     }
 
     #[test]
-    fn ime_cursor_rect_pixels_returns_none_without_cursor() {
-        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, false, 10.0, 20.0, None);
+    fn calc_cursor_rect_returns_none_without_cursor() {
+        let rect = calc_cursor_rect(18.0, 10.0, 20.0, None);
 
         assert!(rect.is_none());
     }
 
     #[test]
-    fn ime_cursor_rect_pixels_uses_cursor_position() {
-        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, false, 10.0, 20.0, Some((2, 3)));
+    fn calc_cursor_rect_uses_cursor_position() {
+        let rect = calc_cursor_rect(18.0, 10.0, 20.0, Some((2, 3)));
 
         assert_eq!(rect, Some((30.0, 58.0, 10.0, 20.0)));
-    }
-
-    #[test]
-    fn ime_cursor_rect_pixels_includes_tab_bar_offset() {
-        let rect = ime_cursor_rect_pixels(true, 24.0, 18.0, false, 10.0, 20.0, Some((1, 2)));
-
-        assert_eq!(rect, Some((20.0, 62.0, 10.0, 20.0)));
-    }
-
-    #[test]
-    fn ime_cursor_rect_pixels_follows_content_under_title_bar() {
-        // A full screen is drawn from the top, so the title bar adds nothing.
-        let rect = ime_cursor_rect_pixels(false, 24.0, 18.0, true, 10.0, 20.0, Some((2, 3)));
-        assert_eq!(rect, Some((30.0, 40.0, 10.0, 20.0)));
-
-        let rect = ime_cursor_rect_pixels(true, 24.0, 18.0, true, 10.0, 20.0, Some((1, 2)));
-        assert_eq!(rect, Some((20.0, 44.0, 10.0, 20.0)));
     }
 }
