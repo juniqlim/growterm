@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,10 +20,8 @@ use crate::lock::LockRecover;
 use crate::tab::{TabManager, TerminalState};
 use crate::window_registry::WindowId;
 
-/// 탭과 폴더가 바뀌었는지 보는 간격. 바뀌었으면 바로 저장한다.
-const CHECK_INTERVAL: Duration = Duration::from_secs(2);
-/// 화면 기록만 바뀌었을 때 저장하는 간격. 기록은 수 MB가 될 수 있어 드물게 쓴다.
-const HISTORY_INTERVAL: Duration = Duration::from_secs(60);
+/// 쓰는 동안 저장하는 간격. 기록은 수 MB가 될 수 있어 드물게 쓴다.
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn session() -> &'static Session {
     static SESSION: OnceLock<Session> = OnceLock::new();
@@ -84,19 +82,13 @@ struct Live {
     current: Option<WindowId>,
 }
 
-#[derive(Default)]
-struct LastSave {
-    layout: u64,
-    content: u64,
-    at: Option<Instant>,
-}
-
 pub struct Session {
     /// 빈 경로면 저장하지 않는다.
     file: PathBuf,
     keep_history: AtomicBool,
     live: Mutex<Live>,
-    last_save: Mutex<LastSave>,
+    /// 마지막으로 저장한 내용의 해시
+    last_save: Mutex<u64>,
 }
 
 impl Session {
@@ -135,8 +127,8 @@ impl Session {
         }
         unsafe { libc::atexit(save_at_exit) };
         std::thread::spawn(move || loop {
-            std::thread::sleep(CHECK_INTERVAL);
-            self.save_if_due(Instant::now());
+            std::thread::sleep(SAVE_INTERVAL);
+            self.save();
         });
     }
 
@@ -193,34 +185,21 @@ impl Session {
         }
     }
 
+    /// 지난번 저장한 뒤로 바뀐 것이 있으면 저장한다.
     pub fn save(&self) {
-        let mut last = self.last_save.lock_recover();
-        self.save_as(&mut last, Instant::now());
-    }
-
-    fn save_if_due(&self, now: Instant) {
-        let mut last = self.last_save.lock_recover();
-        let history_due = last.at.is_none_or(|at| now.duration_since(at) >= HISTORY_INTERVAL);
-        if history_due || self.layout() != last.layout {
-            self.save_as(&mut last, now);
-        }
-    }
-
-    fn save_as(&self, last: &mut LastSave, now: Instant) {
         if self.file.as_os_str().is_empty() {
             return;
         }
-        last.layout = self.layout();
-        last.at = Some(now);
+        let mut last = self.last_save.lock_recover();
         let saved = self.snapshot();
         if saved.windows.is_empty() {
             return;
         }
         let result = toml::to_string(&saved).map_err(io::Error::other).and_then(|text| {
             let content = hash(&text);
-            if content != last.content {
+            if content != *last {
                 write_private(&self.file, &text)?;
-                last.content = content;
+                *last = content;
             }
             Ok(())
         });
@@ -229,21 +208,12 @@ impl Session {
         }
     }
 
-    /// 화면 기록을 뺀 나머지. 폴더도 이때 새로 읽는다.
-    fn layout(&self) -> u64 {
-        let mut live = self.live.lock_recover();
-        let mut parts = Vec::new();
-        for tab in live.windows.values_mut().flat_map(|window| &mut window.tabs) {
-            tab.refresh_cwd();
-            parts.push((Arc::as_ptr(&tab.terminal) as usize, tab.cwd.clone()));
-        }
-        hash(&(parts, self.keep_history.load(Ordering::Relaxed)))
-    }
-
+    /// 지금 열려 있는 창들.
     fn snapshot(&self) -> SavedSession {
         // 기록을 글로 바꾸는 동안 창들이 기다리지 않게 목록만 베껴 나온다.
         let (active, windows) = {
-            let live = self.live.lock_recover();
+            let mut live = self.live.lock_recover();
+            live.windows.values_mut().flat_map(|w| &mut w.tabs).for_each(LiveTab::refresh_cwd);
             let active = live.windows.keys().position(|id| live.current == Some(*id)).unwrap_or(0);
             let windows: Vec<_> = live.windows.values().map(|w| (w.active, w.tabs.clone())).collect();
             (active, windows)
@@ -294,6 +264,7 @@ mod tests {
     use growterm_grid::Grid;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
 
     /// 테스트마다 고유한 임시 폴더. 끝나면 지운다.
     struct Dir(PathBuf);
@@ -433,30 +404,41 @@ mod tests {
         session.set_keep_history(false);
         assert_eq!(histories(&session.load()), [[""]]);
 
-        // 이미 저장한 기록도 다음 확인 때 지운다.
-        session.save_if_due(Instant::now());
+        // 이미 저장한 기록도 다음 저장 때 지운다.
+        session.save();
         assert!(!std::fs::read_to_string(&session.file).unwrap().contains("secret"));
         assert_eq!(session.load().windows[0].tabs[0].cwd.as_deref(), Some(dir.0.as_path()));
     }
 
     #[test]
-    fn a_new_tab_is_saved_at_once_but_new_output_waits() {
+    fn the_file_is_written_only_when_something_changed() {
         let dir = Dir::new();
         let session = dir.session();
-        let start = Instant::now();
         let first = tab("a", None);
         session.set_tabs(1, vec![first.clone()], 0);
-        session.save_if_due(start);
+        session.save();
+        std::fs::remove_file(&session.file).unwrap();
+        session.save();
+        assert!(!session.file.exists());
 
         history::replay(&mut first.terminal.lock_recover().grid, "b");
-        session.save_if_due(start + CHECK_INTERVAL);
-        assert_eq!(histories(&session.load()), [["a"]]);
-        session.save_if_due(start + HISTORY_INTERVAL);
+        session.save();
         assert_eq!(histories(&session.load()), [["ab"]]);
 
         session.set_tabs(1, vec![first, tab("c", None)], 0);
-        session.save_if_due(start + HISTORY_INTERVAL + CHECK_INTERVAL);
+        session.save();
         assert_eq!(histories(&session.load()), [["ab", "c"]]);
+    }
+
+    #[test]
+    fn saving_reads_where_the_shell_is_now() {
+        let dir = Dir::new();
+        let session = dir.session();
+        let mut live = tab("a", Some(&dir.0));
+        live.shell = Some(std::process::id());
+        session.set_tabs(1, vec![live], 0);
+        session.save();
+        assert_eq!(session.load().windows[0].tabs[0].cwd, std::env::current_dir().ok());
     }
 
     #[test]

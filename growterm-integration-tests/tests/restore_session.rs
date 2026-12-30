@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 
 use growterm_integration_tests::{build_binary, cleanup, spawn_command};
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    wait_up_to(Duration::from_secs(20), what, done);
+}
+
+fn wait_up_to(timeout: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !done() {
         assert!(Instant::now() < deadline, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(100));
@@ -153,20 +157,21 @@ fn windows_come_back_as_windows_except_the_closed_one() {
 }
 
 /// 닫은 탭의 내용은 없어지지만, 다음 실행은 그 폴더에서 시작한다.
-fn closing_the_last_tab_keeps_only_its_folder(name: &str, input_end: &str, key: Option<&str>) {
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "launches the app; run with `cargo test -- --ignored`"]
+fn a_tab_closed_with_the_shortcut_keeps_only_its_folder() {
     let bin = build_binary();
-    let dir = std::env::temp_dir().join(format!("growterm_session_{name}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("growterm_session_cmd_w_{}", std::process::id()));
     let work = dir.join("work dir");
     std::fs::create_dir_all(&work).unwrap();
     let work = work.canonicalize().unwrap();
 
     {
-        let input = format!("cd '{}'; echo first-$((40+2)){input_end}\n", work.display());
+        let input = format!("cd '{}'; echo first-$((40+2))\n", work.display());
         let mut app = App::start(&bin, &dir, &input);
         app.wait_for_state("the output", |s| s.contains("first-42"));
-        if let Some(key) = key {
-            app.press(key);
-        }
+        app.press("key 13 cmd");
         app.wait_for_exit();
     }
     let saved = std::fs::read_to_string(dir.join("session.toml")).unwrap();
@@ -181,17 +186,19 @@ fn closing_the_last_tab_keeps_only_its_folder(name: &str, input_end: &str, key: 
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "launches the app; run with `cargo test -- --ignored`"]
-fn a_tab_closed_with_the_shortcut_keeps_only_its_folder() {
-    closing_the_last_tab_keeps_only_its_folder("cmd_w", "", Some("key 13 cmd"));
-}
+fn a_tab_whose_shell_ended_leaves_no_output() {
+    let bin = build_binary();
+    let dir = std::env::temp_dir().join(format!("growterm_session_exit_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
 
-#[test]
-#[ignore = "launches the app; run with `cargo test -- --ignored`"]
-fn a_tab_whose_shell_ended_keeps_only_its_folder() {
-    // 폴더는 2초마다 확인하므로 그동안 셸이 살아 있어야 한다.
-    closing_the_last_tab_keeps_only_its_folder("exit", "; sleep 3; exit", None);
+    let mut app = App::start(&bin, &dir, "echo first-$((40+2)); sleep 1; exit\n");
+    app.wait_for_state("the output", |s| s.contains("first-42"));
+    app.wait_for_exit();
+    let saved = std::fs::read_to_string(dir.join("session.toml")).unwrap();
+    assert!(!saved.contains("first-42"), "{saved}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -205,7 +212,8 @@ fn a_killed_app_still_restarts_in_the_last_directory() {
 
     {
         let _app = App::start(&bin, &dir, &format!("cd '{}'\n", work.display()));
-        wait_until("the directory is saved", || {
+        // 쓰는 동안에는 60초마다 저장한다.
+        wait_up_to(Duration::from_secs(80), "the directory is saved", || {
             std::fs::read_to_string(dir.join("session.toml"))
                 .is_ok_and(|s| s.contains(&format!("cwd = \"{}\"", work.display())))
         });
