@@ -4,6 +4,7 @@ mod config;
 mod copy_mode;
 mod last_cwd;
 mod search_mode;
+mod overlay;
 mod pomodoro;
 mod platform;
 mod response_timer;

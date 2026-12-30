@@ -43,6 +43,7 @@ impl FreezeLog {
     }
 }
 use crate::copy_mode::CopyMode;
+use crate::overlay::{self, Overlay};
 use crate::pomodoro::{Pomodoro, TickResult};
 use crate::search_mode::SearchMode;
 use crate::selection::{self, Selection};
@@ -493,15 +494,9 @@ pub fn run(
     window.watch_config(crate::config::config_path(), crate::config::pomodoro_reset_path());
     window.set_transparent_mode(transparent_tab_bar);
     title_bar_height = covered_by_title_bar(&window, transparent_tab_bar);
-    // hover_url_ranges: Vec of (abs_row, start_col, end_col) for Cmd+hover URL underline (multi-row)
-    let mut hover_url_ranges: Vec<(u32, u16, u16)> = Vec::new();
+    let mut overlay = Overlay::default();
     let mut scrollbar_dragging = false;
-    let mut scrollbar_visible_until: Option<Instant> = None;
     const SCROLLBAR_HIT_WIDTH: f32 = 20.0;
-    const SCROLLBAR_SHOW_DURATION: Duration = Duration::from_millis(1500);
-    // copy flash: screen row to highlight briefly after Cmd+A
-    let mut copy_flash: Option<(u16, u16, Instant)> = None;
-    const COPY_FLASH_DURATION: Duration = Duration::from_millis(150);
     let mut tab_dragging: Option<usize> = None;
     let mut tab_drag_start_x: f32 = 0.0;
     let mut mouse_press = MousePress::default();
@@ -533,7 +528,8 @@ pub fn run(
     }
     macro_rules! do_render {
         () => {{
-            let show_scrollbar = scrollbar_dragging || scrollbar_visible_until.is_some_and(|t| t > Instant::now());
+            let now = Instant::now();
+            let show_scrollbar = scrollbar_dragging || overlay.scrollbar_visible(now);
             window.set_has_selection(!sel.is_empty());
             let search_hl = search_mode.highlight_ranges();
             let search_cur = search_mode.current_match().map(|m| (m.abs_row, m.col_start, m.col_end));
@@ -543,7 +539,7 @@ pub fn run(
                 None
             };
             let hover = tab_hover!();
-            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, &hover_url_ranges, pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, copy_flash, tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
+            if render_with_tabs(&mut drawer, &tabs, &preedit, &sel, overlay.underlined(), pomodoro.is_input_blocked(), pomodoro.coaching_lines().as_deref(), show_scrollbar, overlay.flashing_rows(now), tab_dragging, hover, transparent_tab_bar, title_bar_height, header_opacity, &search_hl, search_cur, search_bar_info, tint_now!()) {
                 window.request_redraw();
             }
         }};
@@ -551,7 +547,7 @@ pub fn run(
 
     macro_rules! render_with_scrollbar {
         () => {{
-            scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_SHOW_DURATION);
+            overlay.show_scrollbar(Instant::now());
             do_render!();
         }};
     }
@@ -858,11 +854,11 @@ pub fn run(
                                     selection::input_line_text(&state.grid);
                                 drop(state);
                                 copy_to_clipboard(&text);
-                                copy_flash = Some((flash_start, flash_end, Instant::now()));
+                                overlay.flash_rows(flash_start, flash_end, Instant::now());
                                 do_render!();
                                 let w = window.clone();
                                 std::thread::spawn(move || {
-                                    std::thread::sleep(COPY_FLASH_DURATION);
+                                    std::thread::sleep(overlay::FLASH_DURATION);
                                     w.request_redraw();
                                 });
                             }
@@ -1162,7 +1158,7 @@ pub fn run(
                         }
                     }
                     sel.clear();
-                    hover_url_ranges.clear();
+                    overlay.underline(Vec::new());
                     window.request_redraw();
                     continue;
                 }
@@ -1283,9 +1279,8 @@ pub fn run(
                 } else {
                     Vec::new()
                 };
-                if new_ranges != hover_url_ranges {
-                    window.set_pointing_hand_cursor(!new_ranges.is_empty());
-                    hover_url_ranges = new_ranges;
+                if overlay.underline(new_ranges) {
+                    window.set_pointing_hand_cursor(!overlay.underlined().is_empty());
                     window.request_redraw();
                 }
             }
@@ -1335,12 +1330,6 @@ pub fn run(
                 do_render!();
             }
             AppEvent::RedrawRequested => {
-                // Expire copy flash
-                if let Some((_, _, t)) = copy_flash {
-                    if t.elapsed() >= COPY_FLASH_DURATION {
-                        copy_flash = None;
-                    }
-                }
                 let tick_result = pomodoro.tick();
                 if tick_result == TickResult::StartedBreak {
                     if let Some(f) = flog.as_mut() { f.log("break_started"); }
@@ -1924,7 +1913,7 @@ fn shell_escape(path: &str) -> String {
 }
 
 /// Returns true if the glyph budget was exceeded and another redraw is needed.
-fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, copy_flash: Option<(u16, u16, Instant)>, tab_dragging: Option<usize>, tab_hover: Option<growterm_gpu_draw::TabHover>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
+fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, sel: &Selection, hover_url_ranges: &[(u32, u16, u16)], is_break: bool, break_text: Option<&[String]>, show_scrollbar: bool, flashing_rows: Option<(u16, u16)>, tab_dragging: Option<usize>, tab_hover: Option<growterm_gpu_draw::TabHover>, transparent_tab_bar: bool, title_bar_height: f32, header_opacity: f32, search_highlights: &[(u32, u16, u16)], search_current: Option<(u32, u16, u16)>, search_bar: Option<(&str, usize, usize)>, unfocused_tint: [f32; 4]) -> bool {
     let tab = match tabs.active_tab() {
         Some(t) => t,
         None => return false,
@@ -1989,12 +1978,10 @@ fn render_with_tabs(drawer: &mut GpuDrawer, tabs: &TabManager, preedit: &str, se
     }
 
     // Copy flash: briefly invert fg/bg on cursor row
-    if let Some((flash_start, flash_end, flash_time)) = copy_flash {
-        if flash_time.elapsed() < Duration::from_millis(150) {
-            for cmd in commands.iter_mut() {
-                if cmd.row >= flash_start && cmd.row <= flash_end {
-                    std::mem::swap(&mut cmd.fg, &mut cmd.bg);
-                }
+    if let Some((flash_start, flash_end)) = flashing_rows {
+        for cmd in commands.iter_mut() {
+            if cmd.row >= flash_start && cmd.row <= flash_end {
+                std::mem::swap(&mut cmd.fg, &mut cmd.bg);
             }
         }
     }
