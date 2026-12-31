@@ -417,6 +417,25 @@ fn tab_from_tabstop_goes_to_next() {
 }
 
 #[test]
+fn back_tab_returns_to_previous_tabstop() {
+    let mut grid = Grid::new(80, 24);
+    grid.apply(&TerminalCommand::CursorColumn(50));
+    grid.apply(&TerminalCommand::BackTab(1));
+    assert_eq!(grid.cursor_pos(), (0, 48));
+    // Already on a tab stop: goes to the one before it
+    grid.apply(&TerminalCommand::BackTab(2));
+    assert_eq!(grid.cursor_pos(), (0, 32));
+}
+
+#[test]
+fn back_tab_stops_at_first_column() {
+    let mut grid = Grid::new(80, 24);
+    grid.apply(&TerminalCommand::CursorColumn(10));
+    grid.apply(&TerminalCommand::BackTab(5));
+    assert_eq!(grid.cursor_pos(), (0, 0));
+}
+
+#[test]
 fn bell_is_noop() {
     let mut grid = Grid::new(80, 24);
     grid.apply(&TerminalCommand::Print('A'));

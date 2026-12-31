@@ -268,6 +268,7 @@ impl vte::Perform for Handler {
             'd' => self
                 .commands
                 .push(TerminalCommand::CursorRow(first.max(1))),
+            'Z' => self.commands.push(TerminalCommand::BackTab(first.max(1))),
             's' => self.commands.push(TerminalCommand::SaveCursor),
             'u' => self.commands.push(TerminalCommand::RestoreCursor),
             'r' => {
@@ -364,6 +365,13 @@ mod tests {
         let mut parser = VtParser::new();
         let cmds = parser.parse(b"\t");
         assert_eq!(cmds, vec![TerminalCommand::Tab]);
+    }
+
+    #[test]
+    fn parse_back_tab() {
+        let mut parser = VtParser::new();
+        let cmds = parser.parse(b"\x1b[Z\x1b[3Z");
+        assert_eq!(cmds, vec![TerminalCommand::BackTab(1), TerminalCommand::BackTab(3)]);
     }
 
     #[test]

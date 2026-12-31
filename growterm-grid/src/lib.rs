@@ -131,6 +131,10 @@ impl Grid {
                     self.cursor_col = self.cols - 1;
                 }
             }
+            TerminalCommand::BackTab(n) => {
+                let stop = self.cursor_col.div_ceil(8);
+                self.cursor_col = stop.saturating_sub(*n as usize) * 8;
+            }
             TerminalCommand::Bell => {}
             // The grid holds no answer; the reader writes one back.
             TerminalCommand::RequestCursorPosition => {}

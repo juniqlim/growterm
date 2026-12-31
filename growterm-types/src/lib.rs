@@ -138,6 +138,7 @@ pub enum TerminalCommand {
     CarriageReturn,
     Backspace,
     Tab,
+    BackTab(u16),
     Bell,
     DeleteChars(u16),
     InsertChars(u16),
